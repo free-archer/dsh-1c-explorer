@@ -4,7 +4,21 @@
 правками от агента** — по выделенному фрагменту или методу.
 
 Постановка целиком: [`SPEC.md`](./SPEC.md), передача коллегам: [`HANDOVER.md`](./HANDOVER.md)
-(установка с нуля, чек-лист приёмки, откат, типичные проблемы). Код плагина — `plugin/`, тестовый корпус 1С — `src/`
+(установка с нуля, чек-лист приёмки, откат, типичные проблемы).
+
+## Установка из GitHub (для коллег)
+
+Репозиторий: <https://github.com/free-archer/dsh-1c-explorer> (public). Собранный `lib/client.js`
+лежит в репозитории, поэтому копировать каталог и что-то собирать не нужно:
+
+```bash
+ELECTRON_RUN_AS_NODE=1 "/opt/DeepSeek Harness/deepseek-harness" \
+  "/opt/DeepSeek Harness/resources/app/node_modules/@deepseek-ai/dsh/lib/bin.js" \
+  plugin --profile web add github:free-archer/dsh-1c-explorer
+```
+
+Windows: `powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Target github:free-archer/dsh-1c-explorer`.
+После установки — **полный перезапуск приложения**. Подробности: `HANDOVER.md` §4.0. Код плагина — `plugin/`, тестовый корпус 1С — `src/`
 (в пакет не входит). Статус: этапы E0–E5 закрыты, осталась живая проверка в браузере
 после установки плагина в профиль.
 
