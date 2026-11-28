@@ -220,9 +220,9 @@ export const CSS = `
 .bslx-field select.bslx-input { height: 28px; }
 
 /* ---- right panel (native right Sidebar) ------------------------------------
-   The same explorer docked in a narrow column: the tree first, the editor after
-   a module is picked, and the outline as a drawer above the code. Both panes stay
-   mounted, so switching does not lose the CodeMirror view or the tree scroll. */
+   The same explorer docked in a narrow column: the tree first, then the editor
+   with the method outline beside it. Both panes stay mounted, so switching does
+   not lose the CodeMirror view or the tree scroll. */
 .bslx-root-sb { flex-direction: column; }
 .bslx-sb-bar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; min-height: 34px;
   border-bottom: 1px solid var(--dsw-alias-border-l1); font-size: 12px; flex: none; }
@@ -237,10 +237,22 @@ export const CSS = `
 .bslx-sb-code { flex: 1 1 auto; min-width: 0; }
 .bslx-root-sb[data-bslx-pane="tree"] .bslx-sb-code { display: none; }
 .bslx-root-sb[data-bslx-pane="code"] .bslx-sb-tree { display: none; }
-/* The outline is a full-height pane that replaces the code: the narrow column has
-   no room for code + methods side by side. The code stays mounted behind it, so
-   CodeMirror keeps its view, scroll position and selection. */
-.bslx-sb-outline { flex: 1; min-height: 0; overflow: auto; background: var(--dsw-alias-bg-layer-1); }
-.bslx-root-sb[data-bslx-methods="true"] .bslx-sb-body { display: none; }
+/* The outline sits beside the code, as in the tab: the narrow column gives it a
+   share of the width instead of hiding the code, and the user drags the divider
+   to where it suits (double-click resets it). Long method names ellipsize; the
+   row keeps the same content as the tab. */
+.bslx-sb-split { flex: none; width: 6px; cursor: col-resize; background: transparent;
+  border-left: 1px solid var(--dsw-alias-border-l1); margin-left: -1px; }
+.bslx-sb-split:hover, .bslx-sb-split:active {
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 22%, transparent); }
+.bslx-sb-outline { flex: 0 0 auto; min-width: 92px; max-width: 72%; min-height: 0; overflow: auto;
+  background: var(--dsw-alias-bg-layer-1); container-type: inline-size; }
+.bslx-sb-outline .bslx-method { gap: 4px; padding-left: 6px; padding-right: 6px; }
+.bslx-sb-outline .bslx-region { display: none; }
+/* Too narrow for the export badge: the name matters more, the badge stays in the
+   tab and in the row title. */
+@container (max-width: 170px) {
+  .bslx-sb-outline .bslx-badge { display: none; }
+}
 .bslx-icon[data-active="true"] { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
 `

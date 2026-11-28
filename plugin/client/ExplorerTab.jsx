@@ -51,6 +51,26 @@ function copyText(text) {
   return navigator.clipboard.writeText(text).then(() => true, () => false)
 }
 
+/**
+ * Bounds of the methods-column share in the right panel. Neither side may
+ * collapse: the outline keeps a readable minimum, the code keeps the rest.
+ */
+export const OUTLINE_SHARE_MIN = 0.22
+/** Upper bound of the same share. */
+export const OUTLINE_SHARE_MAX = 0.7
+/** Share the right panel starts with (and returns to on a double click). */
+export const OUTLINE_SHARE_DEFAULT = 0.44
+
+/**
+ * Clamp a pointer-derived share to the allowed range.
+ * @param {number} share - wanted fraction of the body width (0..1).
+ * @returns {number} the share to apply.
+ */
+export function clampOutlineShare(share) {
+  if (!Number.isFinite(share)) return OUTLINE_SHARE_DEFAULT
+  return Math.min(OUTLINE_SHARE_MAX, Math.max(OUTLINE_SHARE_MIN, share))
+}
+
 /** One tree row. */
 function TreeNode({ entry, depth, activePath, expanded, rootIndex = 0, onToggle, onOpen }) {
   const isDir = entry.kind === 'dir'
@@ -368,11 +388,17 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   /** Sidebar layout only: which column is on screen. */
   const [pane, setPane] = useState('tree')
   /**
-   * Whether the method outline is on screen. The tab shows it as a third column
-   * and starts with it open; the narrow right panel shows it as a full-height
-   * pane and starts with it closed, so opening a module lands on the code.
+   * Whether the method outline is on screen. Both surfaces show it as a column
+   * beside the code; the wide tab starts with it open, the narrow right panel
+   * starts with it closed so a freshly opened module gets the full width.
    */
   const [outlineOpen, setOutlineOpen] = useState(!isSidebar)
+  /**
+   * Right panel only: the share of the column width the methods pane takes. The
+   * column is narrow, so the user decides where the split between code and
+   * methods sits instead of a fixed ratio.
+   */
+  const [outlineShare, setOutlineShare] = useState(OUTLINE_SHARE_DEFAULT)
 
   /** Load the roots, the config and the top-level listing once per session. */
   const bootstrap = useCallback(async () => {
@@ -704,27 +730,29 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   )
 
   /**
-   * Click on an outline row. In the right panel the outline replaces the code, so
-   * picking a method also brings the code back — otherwise the click would select
-   * a method the user cannot see. The code was hidden behind the methods pane while
-   * the selection was applied, so it is re-measured and revealed one frame later.
+   * Drag the divider between the code and the methods column of the right panel.
+   * The share is clamped so neither side collapses: the outline keeps a readable
+   * minimum and the code keeps the rest.
    */
-  const pickFromOutline = useCallback(
-    (method) => {
-      pickMethod(method)
-      if (!isSidebar) return
-      setOutlineOpen(false)
-      const reveal = () => {
-        const view = editorView.current
-        if (view === null) return
-        view.requestMeasure()
-        selectLines(view, method.startLine, method.endLine)
-      }
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal)
-      else setTimeout(reveal, 0)
-    },
-    [isSidebar, pickMethod],
-  )
+  const beginSplit = useCallback((event) => {
+    event.preventDefault()
+    const body = event.currentTarget.parentElement
+    if (body === null) return
+    const rect = body.getBoundingClientRect()
+    if (rect.width === 0) return
+    const move = (moveEvent) => {
+      const share = (rect.right - moveEvent.clientX) / rect.width
+      setOutlineShare(clampOutlineShare(share))
+    }
+    const stop = () => {
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', stop)
+      document.body.style.userSelect = ''
+    }
+    document.body.style.userSelect = 'none'
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', stop)
+  }, [])
 
   /** Tab keyboard: Alt+↑/↓ walks methods, Escape closes the popovers. */
   useEffect(() => {
@@ -945,7 +973,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   if (isSidebar) {
     const codePane = pane === 'code'
     const rootPath = roots[activeRoot]?.path ?? ''
-    /** The outline replaces the code pane here: the column is too narrow for two. */
+    /** The outline is a column beside the code — the same arrangement as the tab. */
     const methodsPane = codePane && outlineOpen && doc !== null
     return (
       <div
@@ -1051,17 +1079,28 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         <div className={'bslx-sb-body'}>
           <div className={'bslx-side bslx-sb-tree'}>{treeBody}</div>
           <div className={'bslx-main bslx-sb-code'}>{editorBody}</div>
+          {methodsPane ? (
+            <>
+              <div
+                className={'bslx-sb-split'}
+                role={'separator'}
+                aria-orientation={'vertical'}
+                aria-label={'Ширина панели методов'}
+                title={'Потяни, чтобы изменить ширину панели методов'}
+                onMouseDown={beginSplit}
+                onDoubleClick={() => setOutlineShare(OUTLINE_SHARE_DEFAULT)}
+              />
+              <div className={'bslx-sb-outline'} style={{ width: `${Math.round(outlineShare * 100)}%` }}>
+                <OutlinePane
+                  outline={doc.outline ?? null}
+                  activeMethod={activeMethod}
+                  onPick={pickMethod}
+                  onClose={() => setOutlineOpen(false)}
+                />
+              </div>
+            </>
+          ) : null}
         </div>
-        {methodsPane ? (
-          <div className={'bslx-sb-outline'}>
-            <OutlinePane
-              outline={doc.outline ?? null}
-              activeMethod={activeMethod}
-              onPick={pickFromOutline}
-              onClose={() => setOutlineOpen(false)}
-            />
-          </div>
-        ) : null}
         {dialog}
       </div>
     )

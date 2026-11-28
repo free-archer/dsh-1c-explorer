@@ -198,6 +198,17 @@ test('the method outline renders rows, badges and the hide button', renderOpts, 
   assert.match(empty, /Нет открытого модуля/)
 })
 
+test('the methods-column share stays inside its bounds', renderOpts, () => {
+  // The divider of the narrow panel may not collapse either side: the code keeps
+  // room to be read, the methods list keeps room for a name.
+  assert.equal(tab.clampOutlineShare(0.5), 0.5)
+  assert.equal(tab.clampOutlineShare(0.95), tab.OUTLINE_SHARE_MAX)
+  assert.equal(tab.clampOutlineShare(0.01), tab.OUTLINE_SHARE_MIN)
+  assert.equal(tab.clampOutlineShare(Number.NaN), tab.OUTLINE_SHARE_DEFAULT)
+  assert.ok(tab.OUTLINE_SHARE_MIN < tab.OUTLINE_SHARE_DEFAULT)
+  assert.ok(tab.OUTLINE_SHARE_DEFAULT < tab.OUTLINE_SHARE_MAX)
+})
+
 /** Compile the right-panel tab type (it renders the same explorer) the same way. */
 async function compileRightPanelTab() {
   prepareOutDir()
