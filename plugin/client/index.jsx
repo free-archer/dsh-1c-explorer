@@ -1,11 +1,10 @@
 /**
  * dsh-1c-explorer — browser half entry.
  *
- * Registers the stylesheet, one `conversation.view` tab ("1C"), and — when
- * dsh-better-sidebar is installed — the same explorer as a tab in the right
- * panel. The Conversation tab gets the session id and the composer's
- * `inputActions` from its slot contract; the right-panel tab borrows the same
- * composer through an invisible `conversation.composer.dock` entry.
+ * Registers the stylesheet, one `conversation.view` tab ("1C"), and a tab type
+ * of DSH's native right Sidebar (`sidebarRightTabs` + `sidebar.right.pane.tab`).
+ * Both surfaces are session-scoped slots, so the framework hands each of them
+ * the Session id and the composer's `inputActions` directly.
  *
  * Bundled by `scripts/build.mjs` into `lib/client.js` in the `__ModuleLoader__`
  * wire format DSH serves at `/plugins/dsh-1c-explorer/client.js`.

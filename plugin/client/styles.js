@@ -4,8 +4,8 @@
  * follow the shell.
  *
  * Two surfaces share this sheet: the `conversation.view` tab (three columns)
- * and the right-panel tab of dsh-better-sidebar (`.bslx-root-sb`, one narrow
- * column switching between the tree and the editor).
+ * and the native right-panel tab (`.bslx-root-sb`, one narrow column switching
+ * between the tree and the editor).
  */
 export const CSS = `
 .bslx-root { display: flex; flex: 1 1 auto; min-height: 0; height: 100%; overflow: hidden; position: relative;
@@ -216,7 +216,7 @@ export const CSS = `
   color: var(--dsw-alias-label-secondary); }
 .bslx-field select.bslx-input { height: 28px; }
 
-/* ---- right panel (dsh-better-sidebar) --------------------------------------
+/* ---- right panel (native right Sidebar) ------------------------------------
    The same explorer docked in a narrow column: the tree first, the editor after
    a module is picked, and the outline as a drawer above the code. Both panes stay
    mounted, so switching does not lose the CodeMirror view or the tree scroll. */

@@ -350,8 +350,8 @@ export function ObjectTree({ result, busy, error, query, openKeys, onToggle, onO
  *
  * - `tab` (default) — the three-column `conversation.view` tab: tree, editor and
  *   the method outline side by side.
- * - `sidebar` — the same explorer docked in the right panel (dsh-better-sidebar),
- *   where a single narrow column switches between the tree and the editor.
+ * - `sidebar` — the same explorer docked in the right panel (DSH's native right
+ *   Sidebar), where a single narrow column switches between the tree and the editor.
  * @param {object} props - slot props.
  * @param {string} props.sessionId - current session.
  * @param {{ setDraft: Function, submit: Function }} [props.inputActions] - composer actions.
