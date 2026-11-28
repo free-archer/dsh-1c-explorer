@@ -117,8 +117,46 @@ export function clampOutlineShare(share) {
   return Math.min(OUTLINE_SHARE_MAX, Math.max(OUTLINE_SHARE_MIN, share))
 }
 
-/** One tree row. */
-function TreeNode({ entry, depth, activePath, expanded, rootIndex = 0, onToggle, onOpen }) {
+/**
+ * Severity of a git change kind when it propagates to parent folders: a folder
+ * with a deleted file must not look "added", whatever else is inside it.
+ */
+const CHANGE_SEVERITY = { conflicted: 5, deleted: 4, renamed: 3, modified: 2, copied: 2, added: 1, untracked: 1 }
+
+/** One-letter status for a tree row (the tree knows the kind, not the XY codes). */
+const CHANGE_LETTER = { modified: 'M', added: 'A', deleted: 'D', renamed: 'R', copied: 'C', untracked: 'U', conflicted: '!' }
+
+/**
+ * Turn the changed-files list into tree marks.
+ *
+ * A changed file marks itself, and every directory above it gets the most severe
+ * kind of its subtree — that is the "where did anything change" trail the user
+ * needs before opening a single file. Deleted files are not in the tree at all,
+ * so their only visible mark IS the folder trail.
+ *
+ * @param {Array<{ path: string, kind: string }>} files - changed files (root-relative paths).
+ * @returns {{ files: Map<string, string>, folders: Map<string, string> }} kind per path.
+ */
+export function gitTreeMarks(files) {
+  const fileMarks = new Map()
+  const folderMarks = new Map()
+  for (const file of Array.isArray(files) ? files : []) {
+    if (file === null || typeof file !== 'object' || typeof file.path !== 'string') continue
+    const kind = typeof file.kind === 'string' ? file.kind : 'modified'
+    fileMarks.set(file.path, kind)
+    const severity = CHANGE_SEVERITY[kind] ?? 1
+    const parts = file.path.split('/')
+    for (let index = 1; index < parts.length; index += 1) {
+      const folder = parts.slice(0, index).join('/')
+      const previous = folderMarks.get(folder)
+      if (previous === undefined || severity > (CHANGE_SEVERITY[previous] ?? 0)) folderMarks.set(folder, kind)
+    }
+  }
+  return { files: fileMarks, folders: folderMarks }
+}
+
+/** One tree row; `change` is the git kind of this exact path (file or folder trail). */
+function TreeNode({ entry, depth, activePath, expanded, rootIndex = 0, change = null, onToggle, onOpen }) {
   const isDir = entry.kind === 'dir'
   const isOpen = expanded.has(`${rootIndex}::${entry.path}`)
   return (
@@ -126,13 +164,17 @@ function TreeNode({ entry, depth, activePath, expanded, rootIndex = 0, onToggle,
       type={'button'}
       className={'bslx-node'}
       data-kind={entry.kind}
+      data-change={change ?? 'none'}
       data-active={!isDir && activePath === entry.path ? 'true' : 'false'}
       style={{ paddingLeft: `${8 + depth * 12}px` }}
       onClick={() => (isDir ? onToggle(entry.path) : onOpen(entry.path))}
-      title={entry.path}
+      title={change === null ? entry.path : `${entry.path} — изменён (${change})`}
     >
       <span className={'bslx-caret'}>{isDir ? (isOpen ? '▾' : '▸') : ''}</span>
       <span className={'bslx-name'}>{entry.name}</span>
+      {change === null ? null : (
+        <span className={'bslx-change-badge'} data-kind={change}>{isDir ? '●' : CHANGE_LETTER[change] ?? '•'}</span>
+      )}
     </button>
   )
 }
@@ -314,7 +356,7 @@ export function ObjectSearchField({ value, busy, error, onChange, onClear }) {
  * internal name when they differ) and, on a click, the object's modules —
  * object, manager, form — each opening in the editor.
  */
-export function ObjectTree({ result, busy, error, query, openKeys, onToggle, onOpen }) {
+export function ObjectTree({ result, busy, error, query, openKeys, changes = null, onToggle, onOpen }) {
   if (error !== null) return <div className={'bslx-error'}>{error}</div>
   if (result === null) return <div className={'bslx-hint'}>{busy ? 'Поиск объектов…' : 'Поиск объектов…'}</div>
   if (result.objects.length === 0) {
@@ -340,12 +382,14 @@ export function ObjectTree({ result, busy, error, query, openKeys, onToggle, onO
           {objects.map((object) => {
             const key = `${object.root}:${object.path}`
             const isOpen = openKeys.has(key)
+            const objectChange = changes === null ? null : changes.folders.get(object.path) ?? null
             return (
               <div key={key}>
                 <button
                   type={'button'}
                   className={'bslx-node bslx-obj-row'}
                   data-kind={object.modules.length === 0 ? 'quiet' : 'dir'}
+                  data-change={objectChange ?? 'none'}
                   title={`${type}.${object.name}`}
                   style={{ paddingLeft: '20px' }}
                   onClick={() => onToggle(key)}
@@ -355,21 +399,29 @@ export function ObjectTree({ result, busy, error, query, openKeys, onToggle, onO
                   {object.synonym !== null && object.synonym !== object.name
                     ? <span className={'bslx-obj-tech'}>{object.name}</span>
                     : null}
+                  {objectChange === null ? null : <span className={'bslx-change-badge'} data-kind={objectChange}>●</span>}
                 </button>
                 {isOpen
-                  ? object.modules.map((modulePath) => (
-                    <button
-                      type={'button'}
-                      key={modulePath}
-                      className={'bslx-node bslx-obj-mod-row'}
-                      style={{ paddingLeft: '46px' }}
-                      title={modulePath}
-                      onClick={() => onOpen(modulePath, 1)}
-                    >
-                      <span className={'bslx-caret'} />
-                      <span className={'bslx-name'}>{moduleLabel(modulePath)}</span>
-                    </button>
-                  ))
+                  ? object.modules.map((modulePath) => {
+                    const moduleChange = changes === null ? null : changes.files.get(modulePath) ?? null
+                    return (
+                      <button
+                        type={'button'}
+                        key={modulePath}
+                        className={'bslx-node bslx-obj-mod-row'}
+                        data-change={moduleChange ?? 'none'}
+                        style={{ paddingLeft: '46px' }}
+                        title={modulePath}
+                        onClick={() => onOpen(modulePath, 1)}
+                      >
+                        <span className={'bslx-caret'} />
+                        <span className={'bslx-name'}>{moduleLabel(modulePath)}</span>
+                        {moduleChange === null ? null : (
+                          <span className={'bslx-change-badge'} data-kind={moduleChange}>{CHANGE_LETTER[moduleChange] ?? '•'}</span>
+                        )}
+                      </button>
+                    )
+                  })
                   : null}
               </div>
             )
@@ -449,6 +501,8 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   const gitBaseToken = useRef(0)
   const gitToken = useRef(0)
   const diffToken = useRef(0)
+  /** When the changed-files list was last requested, for silent-refresh dedupe. */
+  const gitFetchedAt = useRef(0)
   /** Session whose document the tab is showing (a session switch clears it). */
   const sessionRef = useRef(sessionId)
   /** Identity of this surface in `focusOwners`. */
@@ -707,6 +761,10 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   /** Re-read the changed-files list of the active root. */
   const refreshGit = useCallback(
     async ({ silent = false } = {}) => {
+      // The tree asks for the list on every root change and after saves; a silent
+      // refresh 3 s after the previous one cannot add anything new.
+      if (silent && Date.now() - gitFetchedAt.current < 3000) return
+      gitFetchedAt.current = Date.now()
       const token = (gitToken.current += 1)
       if (!silent) setGitState((current) => ({ ...current, loading: true, error: null }))
       try {
@@ -899,7 +957,13 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     if (next && isSidebar) setPane('tree')
   }, [gitOpen, isSidebar])
 
-  /** Opening the review (or switching the root under it) re-reads the changes. */
+  /** The tree is decorated from git, so the list is read even while Diff is closed. */
+  useEffect(() => {
+    if (roots.length === 0) return
+    void refreshGit({ silent: true })
+  }, [refreshGit, roots])
+
+  /** Opening the review always re-reads the changes (no loading flicker when fresh). */
   useEffect(() => {
     if (!gitOpen) return
     void refreshGit()
@@ -1004,12 +1068,24 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void apiGet('/stat', { sessionId, root: roots[activeRoot]?.path, path: activePath })
         .then((body) => {
-          if (body.mtime !== baseline.mtime) setStale(true)
+          if (body.mtime !== baseline.mtime) {
+            setStale(true)
+            // The agent (or another editor) changed a file: the tree trail must
+            // follow, not wait for a bootstrap.
+            void refreshGit({ silent: true })
+          }
         })
         .catch(() => {})
     }, STALE_POLL_MS)
     return () => clearInterval(timer)
-  }, [activePath, activeRoot, baseline, roots, sessionId, visible])
+  }, [activePath, activeRoot, baseline, refreshGit, roots, sessionId, visible])
+
+  /** Change marks of the tree: changed files plus the folder trail above them. */
+  const treeChanges = useMemo(() => {
+    const data = gitState.data
+    const files = data !== null && data.available === true && Array.isArray(data.files) ? data.files : []
+    return gitTreeMarks(files)
+  }, [gitState.data])
 
   /** The method that contains the current selection, if any. */
   const containingMethod = useMemo(() => {
@@ -1237,6 +1313,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
             error={objError}
             query={objQuery.trim()}
             openKeys={objOpen}
+            changes={treeChanges}
             onToggle={toggleObject}
             onOpen={(path, line) => void openFile(path, line)}
           />
@@ -1256,6 +1333,9 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
                       activePath={activePath}
                       expanded={expanded}
                       rootIndex={activeRoot}
+                      change={entry.kind === 'dir'
+                        ? treeChanges.folders.get(entry.path) ?? null
+                        : treeChanges.files.get(entry.path) ?? null}
                       onToggle={toggle}
                       onOpen={(path) => void openFile(path)}
                     />

@@ -278,6 +278,57 @@ test('the method outline renders rows, badges and the hide button', renderOpts, 
   assert.match(empty, /Нет открытого модуля/)
 })
 
+test('changed files and the folders above them get git marks', renderOpts, () => {
+  // A changed file marks itself; every ancestor folder takes the most severe kind
+  // of its subtree. A deleted file has no row in the tree, so its folder is the
+  // only place where that change can be seen.
+  const marks = tab.gitTreeMarks([
+    { path: 'CommonModules/А/Module.bsl', kind: 'untracked' },
+    { path: 'CommonModules/Б/Module.bsl', kind: 'modified' },
+    { path: 'CommonModules/Удалённый.bsl', kind: 'deleted' },
+    { path: 'Root.bsl', kind: 'added' },
+    { path: '' },
+    null,
+  ])
+  assert.equal(marks.files.get('CommonModules/А/Module.bsl'), 'untracked')
+  assert.equal(marks.files.get('Root.bsl'), 'added')
+  assert.equal(marks.folders.get('CommonModules'), 'deleted', 'удаление важнее изменения и нового файла')
+  assert.equal(marks.folders.get('CommonModules/А'), 'untracked')
+  assert.equal(marks.folders.get('CommonModules/Б'), 'modified')
+  assert.equal(marks.folders.has('Root.bsl'), false, 'файл не создаёт папку')
+  assert.equal(tab.gitTreeMarks(undefined).files.size, 0)
+})
+
+test('the object tree shows the same change marks on objects and modules', renderOpts, () => {
+  const result = {
+    objects: [{
+      root: '/base/src',
+      collection: 'CommonModules',
+      type: 'Общий модуль',
+      name: 'А',
+      synonym: 'А',
+      path: 'CommonModules/А',
+      kind: 'dir',
+      modules: ['CommonModules/А/Module.bsl'],
+    }],
+    truncated: false,
+    scanned: 1,
+  }
+  const changes = tab.gitTreeMarks([{ path: 'CommonModules/А/Module.bsl', kind: 'untracked' }])
+  const html = renderToStaticMarkup(createElement(tab.ObjectTree, {
+    result,
+    busy: false,
+    error: null,
+    query: 'модуль',
+    openKeys: new Set(['/base/src:CommonModules/А']),
+    changes,
+    onToggle: () => {},
+    onOpen: () => {},
+  }))
+  assert.match(html, /data-change="untracked"/)
+  assert.match(html, /bslx-change-badge" data-kind="untracked">U</)
+})
+
 test('a refused root is explained in words, not by the host code', renderOpts, () => {
   // The stale-root case is repaired by the tab itself; if repair fails, the panel
   // must say what to do instead of printing ROOT_UNKNOWN.

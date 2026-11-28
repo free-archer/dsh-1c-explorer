@@ -65,6 +65,26 @@ export const CSS = `
 .bslx-node[data-kind="dir"] { color: var(--dsw-alias-label-secondary); }
 .bslx-caret { width: 12px; flex: none; opacity: .7; }
 .bslx-name { overflow: hidden; text-overflow: ellipsis; }
+/* ---- git change marks in the tree -------------------------------------------
+   A changed file is coloured by its status, and every folder above it carries the
+   most severe status of its subtree plus a dot. That trail is how a change is
+   found without opening Diff: deleted files have no row of their own, so their
+   folder is the only place they can be seen. */
+.bslx-node[data-change="modified"] .bslx-name,
+.bslx-node[data-change="renamed"] .bslx-name,
+.bslx-node[data-change="copied"] .bslx-name { color: var(--dsw-alias-state-warn-primary); }
+.bslx-node[data-change="added"] .bslx-name,
+.bslx-node[data-change="untracked"] .bslx-name { color: var(--dsw-alias-state-success-primary); }
+.bslx-node[data-change="deleted"] .bslx-name,
+.bslx-node[data-change="conflicted"] .bslx-name { color: var(--dsw-alias-state-error-primary); }
+.bslx-change-badge { flex: none; margin-left: auto; padding-left: 6px; font-size: 10px; font-weight: 600;
+  font-variant-numeric: tabular-nums; opacity: .95; }
+.bslx-change-badge[data-kind="modified"], .bslx-change-badge[data-kind="renamed"],
+.bslx-change-badge[data-kind="copied"] { color: var(--dsw-alias-state-warn-primary); }
+.bslx-change-badge[data-kind="added"], .bslx-change-badge[data-kind="untracked"] {
+  color: var(--dsw-alias-state-success-primary); }
+.bslx-change-badge[data-kind="deleted"], .bslx-change-badge[data-kind="conflicted"] {
+  color: var(--dsw-alias-state-error-primary); }
 
 /* ---- center column: toolbar + editor ---- */
 .bslx-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
