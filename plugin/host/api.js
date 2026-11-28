@@ -11,10 +11,13 @@
  *   GET    /roots               codebase roots for a session
  *   GET    /tree                one directory listing
  *   GET    /file                one module with rewrite metadata
+ *   POST   /file                save the user's edit (BOM/EOL preserved)
  *   GET    /stat                size + mtime, for cheap change polling
  *   GET    /outline             methods and regions of one module
  *   GET    /search              codebase-wide literal/regexp search
  *   GET    /objects             codebase-wide 1C object search by name/synonym
+ *   GET    /git/status          changed files of one codebase root
+ *   GET    /git/diff            HEAD version and working copy of one file
  *   GET    /config              plugin configuration
  *   POST   /config              patch plugin configuration
  *   POST   /focus               remember the editor target for a session
@@ -24,7 +27,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { statSync } from 'node:fs'
+import { statSync, writeFileSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { normalizeConfig, saveConfig } from './config.js'
 import {
@@ -36,15 +39,26 @@ import {
   searchCodebase,
   searchObjects,
 } from './codebase.js'
+import { gitChanges, gitFileDiff } from './git.js'
 import { PathPolicyError, resolveUnderRoot, selectRoot } from './paths.js'
 import { fingerprint } from '../shared/bsl-context.js'
 
 /** Files above this size are listed but not served as text. */
 export const MAX_TEXT_BYTES = 2 * 1024 * 1024
+/** Largest edit the browser may submit back (a 2 MB module plus JSON escaping). */
+const MAX_SAVE_BYTES = 6 * 1024 * 1024
+/** JSON request bodies other than a file save. */
+const MAX_BODY_BYTES = 512 * 1024
 /** Directories that are noise inside a 1C dump and stay hidden by default. */
 const HIDDEN_DIRS = new Set(['.git', '.svn', 'node_modules', '.idea', '.vscode'])
 /** Extensions the tree treats as source (everything else is listed, not opened as code). */
 const SOURCE_EXT = /\.(bsl|os)$/i
+/** Methods that need a request body and the HTTP verbs they accept. */
+const ROUTE_METHODS = {
+  '/config': ['GET', 'POST'],
+  '/focus': ['POST', 'DELETE'],
+  '/file': ['GET', 'POST'],
+}
 
 /** Write one JSON response. */
 function sendJson(res, status, body) {
@@ -144,12 +158,12 @@ export async function readSource(root, rel) {
 }
 
 /** Read and parse a JSON request body (bounded). */
-async function readBody(req) {
+async function readBody(req, limit = MAX_BODY_BYTES) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > 512 * 1024) throw new PathPolicyError('BODY_TOO_LARGE', 'тело запроса слишком большое')
+    if (size > limit) throw new PathPolicyError('BODY_TOO_LARGE', 'тело запроса слишком большое')
     chunks.push(chunk)
   }
   if (chunks.length === 0) return {}
@@ -158,6 +172,19 @@ async function readBody(req) {
   } catch {
     throw new PathPolicyError('BODY_INVALID', 'тело запроса не является JSON')
   }
+}
+
+/**
+ * Convert the browser's text (always `\n`-separated, CodeMirror's own form) back
+ * to the line ending the file already uses. A mixed-ending file keeps the
+ * majority style it was read with, so saving never rewrites the whole file.
+ * @param {string} text - submitted text.
+ * @param {string} eol - line ending of the file on disk.
+ * @returns {string} text ready to write.
+ */
+export function applyEol(text, eol) {
+  const normalized = text.replace(/\r\n/g, '\n')
+  return eol === '\n' ? normalized : normalized.replace(/\n/g, eol)
 }
 
 /**
@@ -195,7 +222,7 @@ export function createHandler(deps) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const route = url.pathname.replace(/^\/dsh-1c-explorer\/api/, '') || '/'
     const sessionId = url.searchParams.get('sessionId')
-    const allowed = route === '/config' ? ['GET', 'POST'] : route === '/focus' ? ['POST', 'DELETE'] : ['GET']
+    const allowed = ROUTE_METHODS[route] ?? ['GET']
     if (!allowed.includes(req.method ?? 'GET')) {
       sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', route, method: req.method ?? null })
       return
@@ -257,6 +284,72 @@ export function createHandler(deps) {
         }
         const root = selectRoot(roots, url.searchParams.get('root'))
         sendJson(res, 200, { ok: true, ...(await readSource(root, path)) })
+        return
+      }
+      if (req.method === 'POST' && route === '/file') {
+        // The user's own save. The agent's guarantee (`bsl_edit`) is about the
+        // model; a human typing in the editor must be able to write the whole
+        // module, so this path writes the submitted text — but only through the
+        // same path policy, and only onto the version the editor showed.
+        const body = await readBody(req, MAX_SAVE_BYTES)
+        const path = body.path
+        if (typeof path !== 'string' || path.trim() === '') {
+          throw new PathPolicyError('PATH_REQUIRED', 'не указан путь файла')
+        }
+        if (typeof body.text !== 'string') {
+          throw new PathPolicyError('TEXT_REQUIRED', 'не передан текст файла')
+        }
+        if (body.text.length > MAX_SAVE_BYTES) {
+          throw new PathPolicyError('TEXT_TOO_LARGE', `текст больше ${MAX_SAVE_BYTES} символов`)
+        }
+        const file = resolveFile(scopedRoots(sessionId, body.root), path)
+        const disk = readDocument(file)
+        const diskHash = contentHash(disk.text)
+        const expectHash = typeof body.expectHash === 'string' ? body.expectHash : ''
+        if (body.force !== true && expectHash !== '' && expectHash !== diskHash) {
+          sendJson(res, 409, {
+            ok: false,
+            code: 'FILE_CHANGED',
+            error: 'файл изменился на диске с момента открытия — перечитайте его или сохраните поверх',
+            hash: diskHash,
+          })
+          return
+        }
+        writeFileSync(file.absolute, disk.bom ? `\ufeff${applyEol(body.text, disk.eol)}` : applyEol(body.text, disk.eol), 'utf8')
+        const saved = readDocument(file)
+        const info = statSync(file.absolute)
+        sendJson(res, 200, {
+          ok: true,
+          root: file.root,
+          path: file.path,
+          text: saved.text,
+          bom: saved.bom,
+          eol: saved.eol,
+          lines: saved.lines,
+          size: info.size,
+          mtime: info.mtimeMs,
+          hash: contentHash(saved.text),
+          source: SOURCE_EXT.test(saved.path),
+          outline: saved.outline,
+        })
+        return
+      }
+      if (req.method === 'GET' && route === '/git/status') {
+        const root = selectRoot(rootsOf(sessionId), url.searchParams.get('root'))
+        sendJson(res, 200, { ok: true, ...(await gitChanges(root)) })
+        return
+      }
+      if (req.method === 'GET' && route === '/git/diff') {
+        const path = url.searchParams.get('path')
+        if (path === null) throw new PathPolicyError('PATH_REQUIRED', 'не указан путь файла')
+        const root = selectRoot(rootsOf(sessionId), url.searchParams.get('root'))
+        // A deleted file has no working-tree entry any more: the path is checked
+        // lexically (still inside the root) instead of requiring an existing file.
+        resolveUnderRoot(root, path)
+        sendJson(res, 200, {
+          ok: true,
+          ...(await gitFileDiff(root, path, { basePath: url.searchParams.get('basePath') })),
+        })
         return
       }
       if (req.method === 'GET' && route === '/stat') {

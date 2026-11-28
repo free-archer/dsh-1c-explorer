@@ -1,17 +1,32 @@
 /**
  * CodeMirror 6 integration: the 1C language over the shared lexer, a highlight
- * style built from the theme's shiki tokens, and a thin imperative wrapper the
- * tab drives.
+ * style built from the theme's shiki tokens, the git quick-diff marks and a thin
+ * imperative wrapper the tab drives.
  *
  * Highlighting note: the lexer (`../shared/bsl-lexer.js`) is the single source of
  * truth — CodeMirror only renders what it classifies, so the editor and the host
  * tools can never disagree about what a comment, a string or a method keyword is.
  *
+ * Editing note: the document is editable (the user saves with Ctrl+S or the
+ * «Сохранить» button; the host writes the file through its path policy). The
+ * quick diff — added/removed/changed lines against `HEAD` — arrives as a separate
+ * state effect, so re-marking never rebuilds the editor or loses the cursor.
+ *
  * @module dsh-1c-explorer/client/editor
  */
 
-import { EditorState } from '@codemirror/state'
-import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view'
+import { EditorState, RangeSet, StateEffect, StateField } from '@codemirror/state'
+import {
+  Decoration,
+  EditorView,
+  GutterMarker,
+  drawSelection,
+  gutter,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+} from '@codemirror/view'
 import {
   HighlightStyle,
   StreamLanguage,
@@ -143,7 +158,9 @@ const theme = EditorView.theme({
     color: 'var(--dsw-alias-label-primary)',
   },
   '.cm-scroller': { fontFamily: 'var(--dsw-font-family-mono, monospace)', lineHeight: '1.5' },
-  '.cm-content': { padding: '8px 0 40px' },
+  // `min-width: 100%` makes a line's background span the whole editor width, the
+  // way the quick-diff highlight reads in VS Code; long lines still widen it.
+  '.cm-content': { padding: '8px 0 40px', minWidth: '100%' },
   '.cm-gutters': {
     backgroundColor: 'var(--dsw-alias-bg-base)',
     color: 'var(--dsw-alias-label-secondary)',
@@ -159,11 +176,133 @@ const theme = EditorView.theme({
   '.cm-selectionMatch': { backgroundColor: 'color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent)' },
 })
 
+/**
+ * Quick-diff marks from the git comparison: line backgrounds for added and
+ * rewritten lines, and a narrow gutter for lines that were removed.
+ *
+ * The pastel backgrounds are mixed from DSH status tokens with a low share, and
+ * the text colour is deliberately NOT touched: a readable module beats a coloured
+ * one, so only the background changes.
+ */
+export const diffMarksTheme = EditorView.theme({
+  '.cm-line.bslx-diff-added': {
+    backgroundColor: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent)',
+    boxShadow: 'inset 2px 0 0 color-mix(in srgb, var(--dsw-alias-state-success-primary) 55%, transparent)',
+  },
+  '.cm-line.bslx-diff-modified': {
+    backgroundColor: 'color-mix(in srgb, var(--dsw-alias-state-warn-primary) 15%, transparent)',
+    boxShadow: 'inset 2px 0 0 color-mix(in srgb, var(--dsw-alias-state-warn-primary) 55%, transparent)',
+  },
+  '.cm-bslx-diff-gutter': {
+    backgroundColor: 'var(--dsw-alias-bg-base)',
+    width: '10px',
+    minWidth: '10px',
+    opacity: '1',
+  },
+  '.cm-bslx-diff-gutter .cm-gutterElement': { padding: '0', display: 'flex', justifyContent: 'center' },
+  '.bslx-gmark-del': {
+    width: '0',
+    height: '0',
+    marginTop: '5px',
+    borderLeft: '5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 85%, transparent)',
+    borderTop: '4px solid transparent',
+    borderBottom: '4px solid transparent',
+    display: 'block',
+  },
+})
+
+/**
+ * Effect carrying a fresh set of quick-diff marks.
+ *
+ * @type {StateEffectType<{ added: number[], modified: number[], removedAt: Array<{ line: number, count: number }> }>}
+ */
+const setDiffMarks = StateEffect.define()
+
+/** Gutter marker of one block of removed lines. */
+class RemovedMarker extends GutterMarker {
+  /** @param {number} count - how many lines disappeared here. */
+  constructor(count) {
+    super()
+    this.count = count
+  }
+
+  /** @param {RemovedMarker} other - marker to compare with. */
+  eq(other) {
+    return other.count === this.count
+  }
+
+  toDOM() {
+    const element = document.createElement('span')
+    element.className = 'bslx-gmark-del'
+    element.title = `В git-версии здесь удалено строк: ${this.count}`
+    return element
+  }
+}
+
+/**
+ * Build the decorations and gutter marks for one document state.
+ * @param {import('@codemirror/state').Text} doc - document.
+ * @param {{ added?: number[], modified?: number[], removedAt?: Array<{ line: number, count: number }> }} marks - 1-based line numbers.
+ */
+function marksFor(doc, marks) {
+  const lines = []
+  const addLine = (lineNumber, className) => {
+    const bounded = Math.max(1, Math.min(lineNumber, doc.lines))
+    lines.push(Decoration.line({ class: className }).range(doc.line(bounded).from))
+  }
+  for (const line of marks.added ?? []) addLine(line, 'bslx-diff-added')
+  for (const line of marks.modified ?? []) addLine(line, 'bslx-diff-modified')
+  const gutters = []
+  for (const gap of marks.removedAt ?? []) {
+    const bounded = Math.max(1, Math.min(gap.line, doc.lines))
+    gutters.push(new RemovedMarker(gap.count).range(doc.line(bounded).from))
+  }
+  lines.sort((left, right) => left.from - right.from)
+  gutters.sort((left, right) => left.from - right.from)
+  return { decorations: Decoration.set(lines, true), gutter: RangeSet.of(gutters, true) }
+}
+
+/** Marks state: line decorations plus the removed-lines gutter. */
+const diffMarksField = StateField.define({
+  create: () => ({ decorations: Decoration.none, gutter: RangeSet.empty }),
+  update(value, transaction) {
+    if (!transaction.docChanged) {
+      for (const effect of transaction.effects) {
+        if (effect.is(setDiffMarks)) return marksFor(transaction.state.doc, effect.value)
+      }
+      return value
+    }
+    // The text moved under the marks: follow it until the next recompute arrives.
+    return {
+      decorations: value.decorations.map(transaction.changes),
+      gutter: value.gutter.map(transaction.changes),
+    }
+  },
+  provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
+})
+
+/** The narrow gutter left of the line numbers: removed-line markers only. */
+const diffGutter = gutter({
+  class: 'cm-bslx-diff-gutter',
+  markers: (view) => view.state.field(diffMarksField, false)?.gutter ?? RangeSet.empty,
+})
+
+/**
+ * Replace the quick-diff marks of an open editor.
+ * @param {EditorView} view - editor view.
+ * @param {{ added?: number[], modified?: number[], removedAt?: Array<{ line: number, count: number }> }} marks - marks to apply.
+ */
+export function applyDiffMarks(view, marks) {
+  view.dispatch({ effects: setDiffMarks.of(marks) })
+}
+
 /** Fresh editor state for one document. */
 function stateFor(handlers, text) {
   return EditorState.create({
     doc: text,
     extensions: [
+      diffMarksField,
+      diffGutter,
       lineNumbers(),
       history(),
       drawSelection(),
@@ -178,8 +317,25 @@ function stateFor(handlers, text) {
       bslLanguage,
       syntaxHighlighting(bslHighlightStyle),
       theme,
-      keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, ...foldKeymap]),
+      diffMarksTheme,
+      keymap.of([
+        // Ctrl/Cmd+S saves the module. Claimed before the browser's own "save
+        // page" binding, which would otherwise write the whole DSH page.
+        {
+          key: 'Mod-s',
+          preventDefault: true,
+          run: () => {
+            handlers.onSave?.()
+            return true
+          },
+        },
+        ...defaultKeymap,
+        ...historyKeymap,
+        ...searchKeymap,
+        ...foldKeymap,
+      ]),
       EditorView.updateListener.of((update) => {
+        if (update.docChanged) handlers.onChange?.(update.state.doc.toString())
         if (!update.selectionSet && !update.docChanged) return
         handlers.onSelection?.(currentSelection(update.view))
         emitSelectionAnchor(update.view, handlers.onSelectionAnchor)
@@ -242,17 +398,35 @@ export function currentSelection(view) {
  * @param {(selection: { startLine: number, endLine: number, empty: boolean, from: number, to: number }) => void} [options.onSelection] - selection callback.
  * @param {(anchor: { left: number, top: number, bottom: number } | null) => void} [options.onSelectionAnchor] - selection position callback (viewport coordinates).
  * @param {(at: { x: number, y: number }) => void} [options.onContextMenu] - right-click on a live selection.
+ * @param {(text: string) => void} [options.onChange] - the user typed: current text, `\n`-separated.
+ * @param {() => void} [options.onSave] - Ctrl/Cmd+S inside the editor.
  * @returns {EditorView} the view.
  */
-export function createEditor({ parent, text, onSelection, onSelectionAnchor, onContextMenu }) {
+export function createEditor({ parent, text, onSelection, onSelectionAnchor, onContextMenu, onChange, onSave }) {
   const view = new EditorView({
-    state: stateFor({ onSelection, onSelectionAnchor, onContextMenu }, text),
+    state: stateFor({ onSelection, onSelectionAnchor, onContextMenu, onChange, onSave }, text),
     parent,
   })
   // Scrolling moves the selection without dispatching an update, so the floating
   // button has to follow the text rather than stay where it was measured.
   view.scrollDOM.addEventListener('scroll', () => emitSelectionAnchor(view, onSelectionAnchor), { passive: true })
   return view
+}
+
+/**
+ * Replace the text of an open editor without creating a new view.
+ *
+ * Used when the file changed on disk (the agent edited it, or the user chose
+ * «перечитать»): the cursor and the marks of the old text would be meaningless,
+ * so the state is rebuilt from scratch and the view is scrolled to the top.
+ *
+ * @param {EditorView} view - editor view.
+ * @param {object} handlers - the same callbacks `createEditor` received.
+ * @param {string} text - new document text.
+ */
+export function resetEditorText(view, handlers, text) {
+  view.setState(stateFor(handlers, text))
+  view.scrollDOM.scrollTop = 0
 }
 
 /**

@@ -199,7 +199,7 @@ export const CSS = `
 .bslx-diff-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12px;
   border-bottom: 1px solid var(--dsw-alias-border-l1); }
 .bslx-diff-head strong { flex: 1; font-weight: 600; }
-.bslx-diff-stat { display: flex; gap: 8px; font-variant-numeric: tabular-nums; font-size: 11.5px; }
+.bslx-diff-stat { display: flex; flex: none; gap: 8px; font-variant-numeric: tabular-nums; font-size: 11.5px; }
 .bslx-diff-minus { color: var(--dsw-alias-state-error-primary); }
 .bslx-diff-plus { color: var(--dsw-alias-state-success-primary); }
 .bslx-diff-body { overflow: auto; padding: 4px 0 8px; }
@@ -211,6 +211,85 @@ export const CSS = `
   color: var(--dsw-alias-state-error-primary); }
 .bslx-diff-line[data-kind="added"] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent);
   color: var(--dsw-alias-state-success-primary); }
+
+
+/* ---- save state ---- */
+.bslx-dirty { color: var(--dsw-alias-state-warn-primary); font-size: 11px; line-height: 1; }
+.bslx-conflict { display: flex; align-items: center; gap: 8px; margin: 8px 10px 0; padding: 6px 10px;
+  border-radius: 6px; font-size: 12px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent);
+  color: var(--dsw-alias-state-warn-primary); }
+.bslx-conflict-text { flex: 1; min-width: 0; }
+.bslx-conflict .bslx-btn { color: var(--dsw-alias-label-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent); }
+
+/* ---- git review: changed files column ---- */
+.bslx-changes { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; }
+.bslx-changes-head { display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1); font-size: 12px; }
+.bslx-changes-head strong { font-weight: 600; letter-spacing: .04em; }
+.bslx-changes-count { font-size: 10.5px; padding: 0 6px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+.bslx-changes-list { flex: 1; min-height: 0; overflow: auto; padding-bottom: 10px; }
+.bslx-change-group { display: flex; flex-direction: column; padding-top: 4px; }
+.bslx-change-group-head { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px 2px;
+  font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
+  color: var(--dsw-alias-label-secondary); }
+.bslx-change-group-count { font-weight: 400; opacity: .7; }
+.bslx-change-row { display: flex; align-items: baseline; gap: 8px; border: none; background: transparent;
+  color: inherit; font: inherit; font-size: 12px; text-align: left; padding: 3px 10px; cursor: pointer; }
+.bslx-change-row:hover { background: var(--dsw-alias-bg-layer-2); }
+.bslx-change-row[data-active="true"] { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
+.bslx-change-flag { flex: none; width: 14px; text-align: center; font-weight: 600; font-size: 11px;
+  color: var(--dsw-alias-label-secondary); }
+.bslx-change-flag[data-kind="added"], .bslx-change-flag[data-kind="untracked"] { color: var(--dsw-alias-state-success-primary); }
+.bslx-change-flag[data-kind="deleted"], .bslx-change-flag[data-kind="conflicted"] { color: var(--dsw-alias-state-error-primary); }
+.bslx-change-flag[data-kind="modified"], .bslx-change-flag[data-kind="renamed"], .bslx-change-flag[data-kind="copied"] {
+  color: var(--dsw-alias-state-warn-primary); }
+.bslx-change-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--dsw-font-family-mono, monospace); font-size: 11.5px; }
+
+/* ---- git review: side-by-side comparison ---- */
+.bslx-diffview { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+  background: var(--dsw-alias-bg-base); }
+.bslx-diffview-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px;
+  font-size: 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); flex: none; }
+.bslx-diffview-path { flex: 1 1 120px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--dsw-font-family-mono, monospace); font-size: 11.5px; }
+.bslx-diffview-head-commit { flex: none; font-family: var(--dsw-font-family-mono, monospace);
+  font-size: 10.5px; color: var(--dsw-alias-label-secondary); }
+.bslx-diffview-body { flex: 1; min-height: 0; overflow: auto; padding-bottom: 24px;
+  font-family: var(--dsw-font-family-mono, monospace); font-size: 12px; line-height: 1.5; }
+.bslx-diffview-hunk { padding: 3px 10px; font-size: 11px; color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-layer-1); position: sticky; top: 0; z-index: 1; }
+/* Both sides get exactly half of the column, so a line's tint covers the whole
+   cell instead of stopping at its own text width. A too-long line is clipped
+   with the full text in the tooltip — the alternative (horizontal scrolling of
+   the whole grid) loses the alignment between the two sides. */
+.bslx-diffview-row { display: grid; grid-template-columns: 3.2em minmax(0, 1fr) 3.2em minmax(0, 1fr);
+  width: 100%; box-sizing: border-box; }
+/* Narrow column: one text column, old and new line numbers side by side. */
+.bslx-diffview-body[data-layout="unified"] .bslx-diffview-row {
+  grid-template-columns: 3.2em 3.2em minmax(0, 1fr); }
+.bslx-diffview-no { padding: 0 6px; text-align: right; color: var(--dsw-alias-label-secondary); opacity: .7;
+  font-variant-numeric: tabular-nums; user-select: none; background: var(--dsw-alias-bg-base);
+  border-right: 1px solid var(--dsw-alias-border-l1); }
+.bslx-diffview-cell { padding: 0 8px; white-space: pre; overflow: hidden; text-overflow: ellipsis;
+  color: var(--dsw-alias-label-primary); }
+/* Removed and changed text keeps its normal colour: the pastel background marks
+   the line, the code stays as readable as in the editor. */
+.bslx-diffview-row[data-kind="chg"] .bslx-diffview-cell[data-side="old"],
+.bslx-diffview-row[data-kind="del"] .bslx-diffview-cell[data-side="old"] {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 13%, transparent); }
+.bslx-diffview-row[data-kind="chg"] .bslx-diffview-cell[data-side="new"] {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent); }
+.bslx-diffview-row[data-kind="add"] .bslx-diffview-cell[data-side="new"] {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 13%, transparent); }
+.bslx-diffview-row[data-kind="chg"] .bslx-diffview-no,
+.bslx-diffview-row[data-kind="del"] .bslx-diffview-no:first-child,
+.bslx-diffview-row[data-kind="add"] .bslx-diffview-no:last-of-type { opacity: .95; }
+
+/* The comparison replaces the editor in the same column; the editor stays
+   mounted, so closing the comparison returns to the same cursor and undo stack. */
+.bslx-editor-wrap[data-bslx-hidden="true"] { display: none; }
 
 /* ---- settings popover ---- */
 .bslx-settings { display: flex; flex-direction: column; gap: 10px; padding: 0 10px 10px;
@@ -255,4 +334,5 @@ export const CSS = `
   .bslx-sb-outline .bslx-badge { display: none; }
 }
 .bslx-icon[data-active="true"] { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
+.bslx-icon-text { font-size: 11.5px; font-weight: 600; letter-spacing: .02em; }
 `

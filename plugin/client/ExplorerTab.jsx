@@ -13,16 +13,32 @@
  * toolbar offers «Файл изменился — показать», which re-reads the module, shows a
  * line diff and selects the changed range.
  *
+ * Two newer surfaces live next to that flow:
+ *   - the module is editable — «Сохранить» / Ctrl+S writes it back through
+ *     `POST /api/file`, guarded by the hash of the version that was opened;
+ *   - «Diff» opens the git review: a column of changed files (`/api/git/status`)
+ *     and, for the clicked file, a side-by-side comparison with `HEAD`
+ *     (`/api/git/diff`). The same `HEAD` text marks added/removed/changed lines in
+ *     the editor while the user types.
+ *
  * @module dsh-1c-explorer/client/ExplorerTab
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { ENFORCEMENT, buildTarget, renderPromptMessage } from '../shared/bsl-context.js'
-import { lineDiff } from '../shared/bsl-diff.js'
+import { diffLines, lineDiff, lineMarks } from '../shared/bsl-diff.js'
 import { apiDelete, apiGet, apiPost } from './api.js'
-import { createEditor, selectLines } from './editor.js'
-import { DiffPanel, OutlinePane, SelectionActionButton, SelectionMenu, SettingsPane } from './panels.jsx'
+import { applyDiffMarks, createEditor, resetEditorText, selectLines } from './editor.js'
+import {
+  ChangesPane,
+  DiffPanel,
+  DiffView,
+  OutlinePane,
+  SelectionActionButton,
+  SelectionMenu,
+  SettingsPane,
+} from './panels.jsx'
 
 /** Rows one directory listing returns; deeper clicks re-fetch. */
 const TREE_PAGE = 500
@@ -31,6 +47,19 @@ const TREE_PAGE = 500
 const treeKey = (rootIndex, path) => `${rootIndex}::${path}`
 /** How often the open module is checked for external changes. */
 const STALE_POLL_MS = 8000
+/** How long after the last keystroke the git line marks are recomputed. */
+const MARKS_DEBOUNCE_MS = 320
+
+/**
+ * CodeMirror keeps the document with `\n` line endings; files may use CRLF. Every
+ * comparison (dirty check, diff, save) goes through this form, so a CRLF module
+ * is not reported as "every line changed" after a round trip.
+ * @param {string | null | undefined} text - text to normalize.
+ * @returns {string} LF-only text.
+ */
+function lfText(text) {
+  return typeof text === 'string' ? text.replace(/\r\n/g, '\n') : ''
+}
 
 /**
  * Which surface last published the "current editor target" per Session. The
@@ -358,6 +387,20 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   const [baseline, setBaseline] = useState(null)
   const [diff, setDiff] = useState(null)
   const [stale, setStale] = useState(false)
+  /** The module was typed in and the text differs from what is on disk. */
+  const [dirty, setDirty] = useState(false)
+  const [saving, setSaving] = useState(false)
+  /** Save was refused because the file changed on disk; the value is the message. */
+  const [saveConflict, setSaveConflict] = useState(null)
+  /** Bumped on every keystroke to debounce the git line marks. */
+  const [docVersion, setDocVersion] = useState(0)
+  /** `HEAD` text of the open module; null when git cannot answer (no marks then). */
+  const [gitBase, setGitBase] = useState(null)
+  /** Whether the left column shows the git file list instead of the tree. */
+  const [gitOpen, setGitOpen] = useState(false)
+  const [gitState, setGitState] = useState({ loading: false, error: null, data: null })
+  /** One `/git/diff` answer, shown instead of the editor while it is set. */
+  const [diffView, setDiffView] = useState(null)
   const [selection, setSelection] = useState(null)
   const [activeMethod, setActiveMethod] = useState(null)
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -378,6 +421,16 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   const menuRef = useRef(null)
   const editorHost = useRef(null)
   const editorView = useRef(null)
+  /** Callbacks handed to CodeMirror; refreshed on every render, never replaced. */
+  const handlersRef = useRef({})
+  /** Latest baseline/HEAD text, read by the stable CodeMirror callbacks. */
+  const baselineRef = useRef(null)
+  const gitBaseRef = useRef(null)
+  /** Guards against a second save while the first one is in flight. */
+  const savingRef = useRef(false)
+  /** Monotonic tokens: a slow answer for a previous file must not win a race. */
+  const gitBaseToken = useRef(0)
+  const diffToken = useRef(0)
   /** Identity of this surface in `focusOwners`. */
   const focusOwner = useRef(null)
   focusOwner.current ??= Symbol('bslx-focus')
@@ -503,6 +556,8 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       setActiveRoot(index)
       setExpanded(new Set())
       setError(null)
+      setDiffView(null)
+      setGitState({ loading: false, error: null, data: null })
       void apiGet('/tree', { sessionId, root: roots[index]?.path, path: '' })
         .then((body) => setListings(new Map([[treeKey(index, ''), body.entries.slice(0, TREE_PAGE)]])))
         .catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)))
@@ -516,35 +571,129 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     setDoc(body)
     setBaseline({ text: body.text, mtime: body.mtime, hash: body.hash })
     setStale(false)
+    setDirty(false)
+    setSaveConflict(null)
     setSelection({ startLine: focusLine ?? 1, endLine: focusLine ?? 1, empty: true })
     setActiveMethod(null)
   }, [])
 
+  /** Ask before throwing away typed-but-unsaved text. */
+  const confirmDiscard = useCallback(() => {
+    if (typeof window === 'undefined' || typeof window.confirm !== 'function') return true
+    return window.confirm('В файле есть несохранённые изменения. Продолжить без сохранения?')
+  }, [])
+
+  /**
+   * `HEAD` text of one module, for the quick-diff marks. A root outside git (or a
+   * binary/large file) simply gets no marks; a file absent from `HEAD` is a new
+   * file, so its whole text is "added".
+   */
+  const loadGitBase = useCallback(
+    async (path, root) => {
+      const token = (gitBaseToken.current += 1)
+      setGitBase(null)
+      if (path === null || root === undefined) return
+      try {
+        const body = await apiGet('/git/diff', { sessionId, root, path })
+        if (token !== gitBaseToken.current) return
+        if (body.available !== true || body.base?.binary === true || body.base?.tooLarge === true) return
+        const text = body.base?.exists === true && typeof body.base.text === 'string' ? body.base.text : ''
+        setGitBase({ path, text })
+      } catch {
+        if (token === gitBaseToken.current) setGitBase(null)
+      }
+    },
+    [sessionId],
+  )
+
   /** Open a module: read it, keep the outline the host parsed. */
   const openFile = useCallback(
     async (path, focusLine = null) => {
+      if (doc !== null && activePath === path) return
+      if (dirty && !confirmDiscard()) return
       setError(null)
       setNotice(null)
       setDiff(null)
+      setDiffView(null)
+      setSaveConflict(null)
       if (isSidebar) setPane('code')
       try {
-        applyDocument(await apiGet('/file', { sessionId, root: roots[activeRoot]?.path, path }), focusLine)
+        const body = await apiGet('/file', { sessionId, root: roots[activeRoot]?.path, path })
+        applyDocument(body, focusLine)
+        void loadGitBase(body.path, body.root)
       } catch (cause) {
         setDoc(null)
         setBaseline(null)
         setError(cause instanceof Error ? cause.message : String(cause))
       }
     },
-    [applyDocument, activeRoot, isSidebar, roots, sessionId],
+    [activePath, applyDocument, activeRoot, confirmDiscard, dirty, doc, isSidebar, loadGitBase, roots, sessionId],
   )
+
+  /** Re-read the changed-files list of the active root. */
+  const refreshGit = useCallback(
+    async ({ silent = false } = {}) => {
+      const root = roots[activeRoot]?.path
+      if (root === undefined) {
+        setGitState({ loading: false, error: null, data: { available: false, files: [], reason: 'корень кодовой базы не найден' } })
+        return
+      }
+      if (!silent) setGitState((current) => ({ ...current, loading: true, error: null }))
+      try {
+        const data = await apiGet('/git/status', { sessionId, root })
+        setGitState({ loading: false, error: null, data })
+      } catch (cause) {
+        setGitState({ loading: false, error: cause instanceof Error ? cause.message : String(cause), data: null })
+      }
+    },
+    [activeRoot, roots, sessionId],
+  )
+
+  /** Show one changed file as a comparison with `HEAD`. */
+  const openDiff = useCallback(
+    async (file) => {
+      const root = roots[activeRoot]?.path
+      if (root === undefined) return
+      const token = (diffToken.current += 1)
+      setDiffView({ path: file.path, basePath: file.origPath ?? null, loading: true, error: null, data: null })
+      if (isSidebar) setPane('code')
+      try {
+        const data = await apiGet('/git/diff', {
+          sessionId,
+          root,
+          path: file.path,
+          basePath: file.origPath ?? undefined,
+        })
+        if (token !== diffToken.current) return
+        setDiffView({ path: file.path, basePath: file.origPath ?? null, loading: false, error: null, data })
+      } catch (cause) {
+        if (token !== diffToken.current) return
+        setDiffView({
+          path: file.path,
+          basePath: file.origPath ?? null,
+          loading: false,
+          error: cause instanceof Error ? cause.message : String(cause),
+          data: null,
+        })
+      }
+    },
+    [activeRoot, isSidebar, roots, sessionId],
+  )
+
+  /** Re-read both sides of the comparison that is on screen. */
+  const refreshDiff = useCallback(() => {
+    if (diffView === null) return
+    void openDiff({ path: diffView.path, origPath: diffView.basePath })
+  }, [diffView, openDiff])
 
   /**
    * Re-read the open module. When the text changed, show the diff and select the
    * changed range — this is how the user sees what the agent did.
    */
   const refreshFile = useCallback(
-    async ({ silent = false } = {}) => {
+    async ({ silent = false, force = false } = {}) => {
       if (activePath === null) return
+      if (!force && dirty && !confirmDiscard()) return
       setError(null)
       try {
         const body = await apiGet('/file', { sessionId, root: roots[activeRoot]?.path, path: activePath })
@@ -552,7 +701,10 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         setDoc(body)
         setBaseline({ text: body.text, mtime: body.mtime, hash: body.hash })
         setStale(false)
+        setDirty(false)
+        setSaveConflict(null)
         setDiff(changes.changed ? changes : null)
+        void loadGitBase(body.path, body.root)
         if (changes.changed) {
           const hunk = changes.hunks[0]
           const startLine = Math.max(1, hunk.startLine)
@@ -566,7 +718,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         setError(cause instanceof Error ? cause.message : String(cause))
       }
     },
-    [activePath, activeRoot, baseline, roots, sessionId],
+    [activePath, activeRoot, baseline, dirty, loadGitBase, roots, sessionId],
   )
 
   /**
@@ -596,29 +748,184 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     [toLocal],
   )
 
-  /** Recreate the editor whenever the document changes. */
+  /** Text currently in the editor (CodeMirror form), or the loaded text when there is no view. */
+  const currentText = () => (editorView.current === null
+    ? (doc === null ? '' : lfText(doc.text))
+    : editorView.current.state.doc.toString())
+
+  /** The user typed: refresh the dirty flag and schedule the git marks. */
+  const handleEditorChange = useCallback((text) => {
+    const base = baselineRef.current
+    setDirty(base === null ? false : lfText(text) !== lfText(base.text))
+    setDocVersion((version) => version + 1)
+  }, [])
+
+  /** Recompute added/changed/removed marks of the live buffer against `HEAD`. */
+  const syncMarks = useCallback(() => {
+    const view = editorView.current
+    const base = gitBaseRef.current
+    if (view === null || base === null || base.path !== activePath) return
+    applyDiffMarks(view, lineMarks(diffLines(base.text, view.state.doc.toString()).hunks))
+  }, [activePath])
+
+  /**
+   * Write the editor buffer back to disk.
+   *
+   * `expectHash` is the hash of the text the editor was opened with: if the file
+   * changed meanwhile, the host refuses with `FILE_CHANGED` and the user decides
+   * between re-reading it and overwriting it deliberately (`force`).
+   */
+  const saveFile = useCallback(
+    async ({ force = false } = {}) => {
+      const view = editorView.current
+      if (doc === null || view === null || savingRef.current) return
+      const text = view.state.doc.toString()
+      if (!force && baselineRef.current !== null && text === lfText(baselineRef.current.text)) {
+        setNotice('Изменений нет — сохранять нечего')
+        return
+      }
+      savingRef.current = true
+      setSaving(true)
+      setError(null)
+      try {
+        const body = await apiPost(
+          '/file',
+          { root: doc.root, path: doc.path, text, expectHash: doc.hash, force },
+          { sessionId },
+        )
+        setDoc((current) => (current === null ? current : {
+          ...current,
+          text: body.text,
+          bom: body.bom,
+          eol: body.eol,
+          lines: body.lines,
+          size: body.size,
+          mtime: body.mtime,
+          hash: body.hash,
+          outline: body.outline,
+        }))
+        setBaseline({ text: body.text, mtime: body.mtime, hash: body.hash })
+        setDirty(false)
+        setSaveConflict(null)
+        setStale(false)
+        setNotice('Сохранено')
+        void refreshGit({ silent: true })
+      } catch (cause) {
+        const code = cause !== null && typeof cause === 'object' ? cause.code : null
+        if (code === 'FILE_CHANGED') setSaveConflict(cause instanceof Error ? cause.message : String(cause))
+        else setError(cause instanceof Error ? cause.message : String(cause))
+      } finally {
+        savingRef.current = false
+        setSaving(false)
+      }
+    },
+    [doc, refreshGit, sessionId],
+  )
+
+  /** Show/hide the git review column. */
+  const toggleGit = useCallback(() => {
+    const next = !gitOpen
+    setGitOpen(next)
+    if (next && isSidebar) setPane('tree')
+  }, [gitOpen, isSidebar])
+
+  /** Opening the review (or switching the root under it) re-reads the changes. */
+  useEffect(() => {
+    if (!gitOpen) return
+    void refreshGit()
+  }, [activeRoot, gitOpen, refreshGit])
+
+  /** Keep the stable refs in sync with the last rendered values. */
+  useEffect(() => {
+    baselineRef.current = baseline
+  }, [baseline])
+
+  useEffect(() => {
+    gitBaseRef.current = gitBase
+  }, [gitBase])
+
+  // The callbacks handed to CodeMirror must be current before the view is created,
+  // so this effect is declared above the creation effect.
+  useEffect(() => {
+    handlersRef.current = {
+      onSelection: (next) => setSelection(next),
+      onSelectionAnchor: handleSelectionAnchor,
+      onContextMenu: handleContextMenu,
+      onChange: handleEditorChange,
+      onSave: () => {
+        void saveFile()
+      },
+    }
+  }, [handleContextMenu, handleEditorChange, handleSelectionAnchor, saveFile])
+
+  const docKey = doc === null ? null : `${doc.root}::${doc.path}`
+
+  /**
+   * Create the editor when another module is opened. Text updates of the SAME
+   * module (save, re-read after an agent edit) replace the state of this view
+   * instead of rebuilding it, so the cursor is not lost on Ctrl+S.
+   */
   useEffect(() => {
     if (editorHost.current === null) return undefined
     editorView.current?.destroy()
     editorView.current = null
-    if (doc === null) return undefined
+    if (doc === null || docKey === null) return undefined
     const view = createEditor({
       parent: editorHost.current,
-      text: doc.text,
-      onSelection: (next) => setSelection(next),
-      onSelectionAnchor: handleSelectionAnchor,
-      onContextMenu: handleContextMenu,
+      text: lfText(doc.text),
+      ...handlersRef.current,
     })
     editorView.current = view
     const initial = selection?.startLine ?? 1
     selectLines(view, initial, initial)
     return () => {
       view.destroy()
-      editorView.current = null
+      if (editorView.current === view) editorView.current = null
     }
     // `selection` is intentionally not a dependency: it is applied once on open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc])
+  }, [docKey])
+
+  /** The module was re-read (or saved elsewhere): swap the text inside the view. */
+  const docText = doc === null ? null : doc.text
+  useEffect(() => {
+    const view = editorView.current
+    if (view === null || docText === null) return
+    const next = lfText(docText)
+    if (view.state.doc.toString() === next) return
+    resetEditorText(view, handlersRef.current, next)
+    setDocVersion((version) => version + 1)
+  }, [docText])
+
+  /** Fresh `HEAD` text (or another module): mark the lines that differ from git. */
+  useEffect(() => {
+    if (docKey === null || gitBase === null) return undefined
+    const timer = setTimeout(syncMarks, 0)
+    return () => clearTimeout(timer)
+  }, [docKey, gitBase, syncMarks])
+
+  /** The user is typing: recompute the marks once the keystrokes settle. */
+  useEffect(() => {
+    if (docVersion === 0) return undefined
+    const timer = setTimeout(syncMarks, MARKS_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [docVersion, syncMarks])
+
+  /** Ctrl/Cmd+S outside the editor (toolbar focus, tree focus) also saves. */
+  useEffect(() => {
+    if (!visible) return undefined
+    const onKeyDown = (event) => {
+      if (event.defaultPrevented) return
+      if (!(event.ctrlKey || event.metaKey) || String(event.key).toLowerCase() !== 's') return
+      const root = rootRef.current
+      const active = typeof document === 'undefined' ? null : document.activeElement
+      if (root === null || active === null || !root.contains(active)) return
+      event.preventDefault()
+      void saveFile()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [saveFile, visible])
 
   /** Poll the open module's mtime so an agent edit does not go unnoticed. */
   useEffect(() => {
@@ -646,6 +953,9 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   /** What would be sent to the agent right now. */
   const target = useMemo(() => {
     if (doc === null) return null
+    // The agent must see the text the user sees: after typing in the editor the
+    // buffer, not the last loaded copy, is the source of truth for the fragment.
+    const text = currentText()
     // A collapsed cursor inside a method means "this whole method"; so does a
     // selection that covers exactly the method (a click in the outline). Any other
     // selection stays a fragment of the containing method.
@@ -658,7 +968,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       return buildTarget({
         path: doc.path,
         root: doc.root,
-        text: doc.text,
+        text,
         startLine: containingMethod.startLine,
         endLine: containingMethod.endLine,
         method: containingMethod,
@@ -669,13 +979,13 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     return buildTarget({
       path: doc.path,
       root: doc.root,
-      text: doc.text,
+      text,
       startLine: selection.startLine,
       endLine: selection.endLine,
       method: containingMethod,
       kind: 'selection',
     })
-  }, [doc, selection, containingMethod])
+  }, [doc, selection, containingMethod, docVersion])
 
   /** Tell the host which fragment the user is looking at. */
   useEffect(() => {
@@ -762,6 +1072,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       if (event.key === 'Escape') {
         setDialogOpen(false)
         setMenu(null)
+        setDiffView(null)
         setSettings((current) => (current.open ? { open: false, busy: false, error: null } : current))
         return
       }
@@ -892,11 +1203,37 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     </>
   )
 
+  /** The comparison window stands in for the editor while a changed file is open. */
+  const diffBody = diffView === null ? null : (
+    <DiffView
+      view={diffView}
+      onClose={() => setDiffView(null)}
+      onOpenFile={() => {
+        const path = diffView.path
+        setDiffView(null)
+        void openFile(path)
+      }}
+      onRefresh={refreshDiff}
+    />
+  )
+
+  /** Git review column: changed files, one click away from the comparison. */
+  const changesBody = (
+    <ChangesPane
+      state={gitState}
+      activePath={diffView === null ? null : diffView.path}
+      onOpen={(file) => void openDiff(file)}
+      onRefresh={() => void refreshGit()}
+      onClose={() => setGitOpen(false)}
+    />
+  )
+
   /** Editor column: change review, the editor itself and its floating controls. */
   const editorBody = (
     <>
+      {diffBody}
       <DiffPanel diff={diff} onClose={() => setDiff(null)} />
-      <div className={'bslx-editor-wrap'} ref={wrapRef}>
+      <div className={'bslx-editor-wrap'} ref={wrapRef} data-bslx-hidden={diffView === null ? 'false' : 'true'}>
         <div className={'bslx-editor'} ref={editorHost}>
           {doc === null ? (
             error !== null ? (
@@ -910,7 +1247,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
             )
           ) : null}
         </div>
-        {anchor !== null && !dialogOpen && target !== null ? (
+        {anchor !== null && !dialogOpen && target !== null && diffView === null ? (
           <SelectionActionButton
             x={anchor.x}
             y={anchor.y}
@@ -921,7 +1258,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
             }}
           />
         ) : null}
-        {menu !== null && target !== null ? (
+        {menu !== null && target !== null && diffView === null ? (
           <SelectionMenu
             x={menu.x}
             y={menu.y}
@@ -942,11 +1279,36 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     </>
   )
 
-  /** Notices, the settings popover and the ask dialog are shared by both layouts. */
+  /** Notices, the conflict bar, the settings popover: shared by both layouts. */
   const statusLines = (
     <>
       {notice === null ? null : <div className={'bslx-notice'}>{notice}</div>}
       {error !== null && doc !== null ? <div className={'bslx-error'}>{error}</div> : null}
+      {saveConflict === null ? null : (
+        <div className={'bslx-conflict'}>
+          <span className={'bslx-conflict-text'}>{saveConflict}</span>
+          <button
+            type={'button'}
+            className={'bslx-btn'}
+            title={'Отбросить несохранённые правки и прочитать файл заново'}
+            onClick={() => {
+              setSaveConflict(null)
+              void refreshFile({ force: true })
+            }}
+          >
+            Перечитать
+          </button>
+          <button
+            type={'button'}
+            className={'bslx-btn bslx-btn-warn'}
+            title={'Записать текст редактора поверх версии с диска'}
+            onClick={() => void saveFile({ force: true })}
+            disabled={saving}
+          >
+            Сохранить поверх
+          </button>
+        </div>
+      )}
       {settings.open ? (
         <SettingsPane
           config={config}
@@ -991,7 +1353,10 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
           ) : null}
           <span className={'bslx-sb-title'} title={codePane ? (doc?.path ?? '') : rootPath}>
             {codePane ? (
-              doc === null ? 'Модуль' : moduleLabel(doc.path)
+              <>
+                {doc === null ? 'Модуль' : moduleLabel(doc.path)}
+                {dirty ? <span className={'bslx-dirty'} title={'Несохранённые изменения'}>●</span> : null}
+              </>
             ) : (
               <>
                 <strong>1C</strong>
@@ -1014,7 +1379,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
           </span>
           {codePane ? (
             <>
-              {stale ? (
+              {stale && !dirty ? (
                 <button
                   type={'button'}
                   className={'bslx-btn bslx-btn-warn'}
@@ -1024,15 +1389,27 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
                   ↻
                 </button>
               ) : null}
-              <button
-                type={'button'}
-                className={'bslx-icon'}
-                title={'Перечитать файл и показать изменения'}
-                onClick={() => void refreshFile()}
-                disabled={activePath === null}
-              >
-                ⟳
-              </button>
+              {dirty || saveConflict !== null ? (
+                <button
+                  type={'button'}
+                  className={'bslx-btn bslx-btn-primary'}
+                  title={'Сохранить (Ctrl+S)'}
+                  onClick={() => void saveFile()}
+                  disabled={saving}
+                >
+                  {saving ? '…' : 'Сохранить'}
+                </button>
+              ) : (
+                <button
+                  type={'button'}
+                  className={'bslx-icon'}
+                  title={'Перечитать файл и показать изменения'}
+                  onClick={() => void refreshFile()}
+                  disabled={activePath === null}
+                >
+                  ⟳
+                </button>
+              )}
               {target === null ? null : (
                 <button
                   type={'button'}
@@ -1049,6 +1426,19 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
               ⟳
             </button>
           )}
+          {/* Available from both panes: the changed-files column replaces the tree,
+              and a click on a file opens the comparison beside the chat. */}
+          <button
+            type={'button'}
+            className={'bslx-icon bslx-icon-text'}
+            data-active={gitOpen ? 'true' : 'false'}
+            title={'Diff: изменения в git'}
+            aria-label={'Diff'}
+            aria-pressed={gitOpen ? 'true' : 'false'}
+            onClick={toggleGit}
+          >
+            Diff
+          </button>
           {/* Available from both panes: from the tree it brings the module's code
               pane first, so the methods of the open module are always one click away. */}
           <button
@@ -1077,7 +1467,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         </div>
         {statusLines}
         <div className={'bslx-sb-body'}>
-          <div className={'bslx-side bslx-sb-tree'}>{treeBody}</div>
+          <div className={'bslx-side bslx-sb-tree'}>{gitOpen ? changesBody : treeBody}</div>
           <div className={'bslx-main bslx-sb-code'}>{editorBody}</div>
           {methodsPane ? (
             <>
@@ -1127,13 +1517,14 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
           )}
           <button type={'button'} className={'bslx-icon'} title={'Обновить'} onClick={() => void bootstrap()}>⟳</button>
         </div>
-        {treeBody}
+        {gitOpen ? changesBody : treeBody}
       </div>
 
       <div className={'bslx-main'}>
         <div className={'bslx-bar'}>
           <span className={'bslx-path'} title={doc?.path ?? ''}>{doc?.path ?? 'файл не открыт'}</span>
-          {stale ? (
+          {dirty ? <span className={'bslx-dirty'} title={'Несохранённые изменения'}>●</span> : null}
+          {stale && !dirty ? (
             <button type={'button'} className={'bslx-btn bslx-btn-warn'} onClick={() => void refreshFile()}>
               Файл изменился — показать
             </button>
@@ -1154,6 +1545,25 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
               </button>
             </>
           )}
+          <button
+            type={'button'}
+            className={'bslx-btn bslx-btn-primary'}
+            title={'Сохранить файл (Ctrl+S)'}
+            onClick={() => void saveFile()}
+            disabled={saving || (doc === null) || (!dirty && saveConflict === null)}
+          >
+            {saving ? '…' : 'Сохранить'}
+          </button>
+          <button
+            type={'button'}
+            className={'bslx-btn'}
+            data-active={gitOpen ? 'true' : 'false'}
+            title={'Diff: изменения в git'}
+            aria-pressed={gitOpen ? 'true' : 'false'}
+            onClick={toggleGit}
+          >
+            Diff{gitState.data !== null && gitState.data.available ? ` ${gitState.data.files.length}` : ''}
+          </button>
           <button
             type={'button'}
             className={'bslx-btn'}

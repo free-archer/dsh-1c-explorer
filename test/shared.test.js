@@ -234,6 +234,41 @@ test('lineDiff marks the changed block and counts both sides', async () => {
   assert.equal(lineDiff('', '').changed, false)
 })
 
+test('diffLines separates scattered edits into hunks and marks their lines', async () => {
+  const { diffLines, diffRows, lineMarks } = await import('../plugin/shared/bsl-diff.js')
+  const lines = Array.from({ length: 20 }, (_, index) => `line ${index + 1}`)
+  const after = lines.slice()
+  after[1] = 'line 2 changed'
+  after[14] = 'line 15 changed'
+  after.push('line 21')
+  const diff = diffLines(lines.join('\n'), after.join('\n'), { context: 1 })
+
+  // Two edits 13 lines apart plus an append are three hunks, not one giant
+  // "everything between the first and the last change".
+  assert.equal(diff.hunks.length, 3)
+  assert.equal(diff.removedCount, 2)
+  assert.equal(diff.addedCount, 3)
+  assert.deepEqual(lineMarks(diff.hunks), { added: [21], modified: [2, 15], removedAt: [] })
+
+  // A replaced line is "modified"; an appended one is "added" — the distinction
+  // is what the editor paints in two different colours.
+  const rows = diffRows(diff.hunks)
+  assert.equal(rows[0].kind, 'hunk')
+  assert.match(rows[0].text, /^@@ /)
+  assert.equal(rows.some((row) => row.kind === 'chg' && row.oldText === 'line 2' && row.newText === 'line 2 changed'), true)
+  assert.equal(rows.some((row) => row.kind === 'add' && row.newNo === 21), true)
+
+  // Deleted lines have no line of their own in the new text: the mark names the gap.
+  const removed = diffLines('a\nb\nc\nd\ne', 'a\nd\ne', { context: 1 })
+  assert.deepEqual(lineMarks(removed.hunks), { added: [], modified: [], removedAt: [{ line: 2, count: 2 }] })
+
+  // A new file reads as "every line added", not "line 1 modified".
+  assert.deepEqual(lineMarks(diffLines('', 'a\nb').hunks), { added: [1, 2], modified: [], removedAt: [] })
+  // CRLF vs LF is not a change: the same module on disk and in the editor.
+  assert.equal(diffLines('a\r\nb\r\n', 'a\nb\n').changed, false)
+  assert.equal(diffLines('same', 'same').hunks.length, 0)
+})
+
 test('foldRangeFor folds regions and methods', () => {
   const outline = parseOutline(MODULE)
   assert.deepEqual(foldRangeFor(outline, 1), { startLine: 1, endLine: 13 })

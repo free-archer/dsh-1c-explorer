@@ -22,11 +22,23 @@ function url(route, params = {}) {
   return `${API}${route}${suffix}`
 }
 
-/** Parse one response into `body`, throwing a coded Error on failure. */
+/**
+ * Parse one response into `body`, throwing a coded Error on failure.
+ *
+ * The host's `code` is carried on the Error as `error.code` as well: a refusal is
+ * not only a message to show — the save conflict is a decision the UI has to
+ * offer (`FILE_CHANGED` → «Сохранить поверх»).
+ */
 async function decode(response) {
   const body = await response.json().catch(() => null)
   if (body === null) throw new Error(`HTTP ${response.status}: ответ не JSON`)
-  if (body.ok !== true) throw new Error(`${body.code ?? `HTTP ${response.status}`}: ${body.error ?? 'запрос не удался'}`)
+  if (body.ok !== true) {
+    const error = new Error(`${body.code ?? `HTTP ${response.status}`}: ${body.error ?? 'запрос не удался'}`)
+    error.code = body.code ?? null
+    error.status = response.status
+    error.body = body
+    throw error
+  }
   return body
 }
 

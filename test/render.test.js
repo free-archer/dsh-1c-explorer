@@ -80,6 +80,10 @@ test('the tab renders its empty state without a session', renderOpts, () => {
   assert.match(html, /Загрузка/)
   // The outline toggle lives in the toolbar even when there is no module yet.
   assert.match(html, /Панель методов/)
+  // Saving and the git review are part of the toolbar from the start (the save
+  // button stays disabled until there is a module with edits).
+  assert.match(html, />Сохранить</)
+  assert.match(html, />Diff</)
   assert.doesNotMatch(html, /class="bslx-outline-pane"/, 'без модуля пустая колонка методов не нужна')
 })
 
@@ -109,6 +113,8 @@ test('the sidebar layout renders the compact tree pane', renderOpts, () => {
   assert.doesNotMatch(html, /Выбери модуль в дереве слева/)
   // The narrow panel keeps the methods toggle, and the methods pane starts closed.
   assert.match(html, /aria-label="Панель методов"/)
+  // The narrow column also offers the git review; it starts on the tree.
+  assert.match(html, /aria-label="Diff"/)
   assert.match(html, /data-bslx-methods="false"/)
   assert.doesNotMatch(html, /class="bslx-sb-outline"/)
 })
@@ -160,6 +166,80 @@ test('the diff and settings panels render their content', renderOpts, async () =
   assert.match(settingsHtml, /<option value="contrast">/)
   assert.match(settingsHtml, /<option value="light">/)
   assert.match(settingsHtml, /<option value="vscode-dark" selected="">/)
+})
+
+test('the git review renders changed files and the side-by-side comparison', renderOpts, async () => {
+  const panels = await compilePanels()
+  const files = [
+    { path: 'CommonModules/А/Module.bsl', origPath: null, index: ' ', worktree: 'M', kind: 'modified', staged: false, unstaged: true },
+    { path: 'CommonModules/Б/Module.bsl', origPath: null, index: 'A', worktree: ' ', kind: 'added', staged: true, unstaged: false },
+  ]
+  const state = { loading: false, error: null, data: { available: true, repoRoot: '/repo', files, truncated: false, reason: null } }
+  const html = renderToStaticMarkup(
+    createElement(panels.ChangesPane, {
+      state,
+      activePath: 'CommonModules/А/Module.bsl',
+      onOpen: () => {},
+      onRefresh: () => {},
+      onClose: () => {},
+    }),
+  )
+  assert.match(html, /data-bslx-changes="true"/)
+  // Staged and working-tree files are two captioned groups, as in VS Code.
+  assert.match(html, /Проиндексировано/)
+  assert.match(html, /Изменения/)
+  assert.match(html, /CommonModules\/А\/Module\.bsl/)
+  assert.match(html, /CommonModules\/Б\/Module\.bsl/)
+  assert.match(html, /data-active="true"/)
+  // Status letters keep their git meaning.
+  assert.match(html, /bslx-change-flag" data-kind="modified">M</)
+  assert.match(html, /bslx-change-flag" data-kind="added">A</)
+
+  const empty = renderToStaticMarkup(
+    createElement(panels.ChangesPane, {
+      state: { loading: false, error: null, data: { available: true, files: [], truncated: false } },
+      activePath: null,
+      onOpen: () => {},
+      onRefresh: () => {},
+      onClose: () => {},
+    }),
+  )
+  assert.match(empty, /Изменений нет/)
+
+  const unavailable = renderToStaticMarkup(
+    createElement(panels.ChangesPane, {
+      state: { loading: false, error: null, data: { available: false, files: [], reason: 'этот корень не входит в git-репозиторий' } },
+      activePath: null,
+      onOpen: () => {},
+      onRefresh: () => {},
+      onClose: () => {},
+    }),
+  )
+  assert.match(unavailable, /git-репозиторий/)
+
+  // The comparison aligns the removed line with the line that replaced it.
+  const view = {
+    path: 'CommonModules/А/Module.bsl',
+    loading: false,
+    error: null,
+    data: {
+      available: true,
+      head: 'abc1234',
+      base: { exists: true, text: 'Процедура А()\r\n\tСообщить("1");\r\nКонецПроцедуры\r\n' },
+      current: { exists: true, text: 'Процедура А()\r\n\tСообщить("2");\r\nКонецПроцедуры\r\n' },
+    },
+  }
+  const diffHtml = renderToStaticMarkup(
+    createElement(panels.DiffView, { view, onClose: () => {}, onOpenFile: () => {}, onRefresh: () => {} }),
+  )
+  assert.match(diffHtml, /data-bslx-diffview="true"/)
+  assert.match(diffHtml, /abc1234/)
+  assert.match(diffHtml, /\+1/)
+  assert.match(diffHtml, /data-kind="chg"/)
+  // React escapes the quotes of the 1C string literal in the markup.
+  assert.match(diffHtml, /Сообщить\(&quot;1&quot;\)/)
+  assert.match(diffHtml, /Сообщить\(&quot;2&quot;\)/)
+  assert.match(diffHtml, /bslx-diffview-row/)
 })
 
 test('the method outline renders rows, badges and the hide button', renderOpts, async () => {

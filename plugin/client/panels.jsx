@@ -1,12 +1,15 @@
 /**
  * Small panels used by the explorer surfaces: the method outline, the "what
- * changed" diff and the settings popover. Kept separate from `ExplorerTab` so the
- * tab body stays about the file flow.
+ * changed" diff, the git review (changed files + the side-by-side comparison) and
+ * the settings popover. Kept separate from `ExplorerTab` so the tab body stays
+ * about the file flow.
  *
  * @module dsh-1c-explorer/client/panels
  */
 
-import { useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+
+import { diffLines, diffRows } from '../shared/bsl-diff.js'
 
 /**
  * Method/region outline of the open module.
@@ -95,6 +98,255 @@ export function DiffPanel({ diff, onClose }) {
           </div>
         ))}
       </div>
+    </div>
+  )
+}
+
+/**
+ * Status letter of one changed file, as git prints it in `git status --short`.
+ * @param {object} file - status entry.
+ * @returns {string} one letter.
+ */
+function statusLetter(file) {
+  if (file.kind === 'untracked') return 'U'
+  if (file.kind === 'conflicted') return '!'
+  if (file.index !== ' ' && file.index !== '?') return file.index
+  return file.worktree
+}
+
+/**
+ * Git review: the files that differ from `HEAD`, grouped the way VS Code groups
+ * them (staged first, then the working-tree changes).
+ *
+ * The panel is a column of the explorer, not a modal: clicking a file opens the
+ * comparison in the editor area, and the list stays visible so the next file is
+ * one click away.
+ *
+ * @param {object} props - panel props.
+ * @param {{ loading: boolean, error: string | null, data: object | null }} props.state - last `/git/status` answer.
+ * @param {string | null} props.activePath - file currently shown in the comparison.
+ * @param {(file: object) => void} props.onOpen - open one file's comparison.
+ * @param {() => void} props.onRefresh - re-read the list.
+ * @param {() => void} props.onClose - return to the file tree.
+ */
+export function ChangesPane({ state, activePath, onOpen, onRefresh, onClose }) {
+  const data = state.data
+  const files = data !== null && data.files !== undefined ? data.files : []
+  const staged = files.filter((file) => file.staged)
+  const unstaged = files.filter((file) => file.unstaged)
+
+  /** One group of rows, with its own caption. */
+  const group = (title, entries) => (entries.length === 0 ? null : (
+    <div className={'bslx-change-group'} key={title}>
+      <div className={'bslx-change-group-head'}>
+        <span>{title}</span>
+        <span className={'bslx-change-group-count'}>{entries.length}</span>
+      </div>
+      {entries.map((file) => (
+        <button
+          type={'button'}
+          key={`${title}:${file.path}`}
+          className={'bslx-change-row'}
+          data-active={activePath === file.path ? 'true' : 'false'}
+          data-kind={file.kind}
+          title={file.origPath === null || file.origPath === undefined ? file.path : `${file.origPath} → ${file.path}`}
+          onClick={() => onOpen(file)}
+        >
+          <span className={'bslx-change-flag'} data-kind={file.kind}>{statusLetter(file)}</span>
+          <span className={'bslx-change-path'}>{file.path}</span>
+        </button>
+      ))}
+    </div>
+  ))
+
+  return (
+    <div className={'bslx-changes'} data-bslx-changes={'true'}>
+      <div className={'bslx-changes-head'}>
+        <strong>Diff</strong>
+        {data !== null && data.available ? <span className={'bslx-changes-count'}>{files.length}</span> : null}
+        <button type={'button'} className={'bslx-icon'} title={'Перечитать изменения'} onClick={onRefresh}>⟳</button>
+        <button type={'button'} className={'bslx-icon'} title={'К файлам кодовой базы'} aria-label={'К файлам'} onClick={onClose}>×</button>
+      </div>
+      {state.error === null ? null : <div className={'bslx-error'}>{state.error}</div>}
+      {state.loading && data === null ? <div className={'bslx-hint'}>Читаю git…</div> : null}
+      {data !== null && !data.available ? (
+        <div className={'bslx-hint'}>{data.reason ?? 'git недоступен для этого корня'}</div>
+      ) : null}
+      {data !== null && data.available && files.length === 0
+        ? <div className={'bslx-hint'}>Изменений нет — рабочее дерево совпадает с HEAD</div>
+        : null}
+      <div className={'bslx-changes-list'}>
+        {group('Проиндексировано', staged)}
+        {group('Изменения', unstaged)}
+      </div>
+      {data !== null && data.truncated === true ? <div className={'bslx-hint'}>Список обрезан — остальное смотрите в git</div> : null}
+    </div>
+  )
+}
+
+/** Rows one comparison renders before it stops. */
+const DIFF_ROWS_LIMIT = 2600
+/** Below this width a two-column comparison is unreadable: switch to unified. */
+const DIFF_SPLIT_MIN_WIDTH = 620
+/** `useLayoutEffect` only exists in a browser; SSR falls back to `useEffect`. */
+const useBrowserLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
+
+/**
+ * One row of the side-by-side comparison: old side and new side share the row, so
+ * a replaced line is readable without jumping between lists.
+ * @param {{ row: object }} props - aligned row.
+ */
+function SplitRow({ row }) {
+  return (
+    <div className={'bslx-diffview-row'} data-kind={row.kind}>
+      <span className={'bslx-diffview-no'}>{row.oldNo === null ? '' : row.oldNo}</span>
+      <span className={'bslx-diffview-cell'} data-side={'old'} title={row.oldText}>{row.oldText}</span>
+      <span className={'bslx-diffview-no'}>{row.newNo === null ? '' : row.newNo}</span>
+      <span className={'bslx-diffview-cell'} data-side={'new'} title={row.newText}>{row.newText}</span>
+    </div>
+  )
+}
+
+/**
+ * The same row in unified form — what a narrow column can actually show. A
+ * replaced line becomes two rows (`-` then `+`), matching the familiar unified
+ * diff instead of two columns squeezed into 340px.
+ * @param {{ row: object }} props - aligned row.
+ */
+function UnifiedRow({ row }) {
+  const prefix = row.kind === 'add' ? '+ ' : row.kind === 'ctx' ? '  ' : '- '
+  if (row.kind === 'ctx') {
+    return (
+      <div className={'bslx-diffview-row'} data-kind={'ctx'}>
+        <span className={'bslx-diffview-no'}>{row.oldNo}</span>
+        <span className={'bslx-diffview-no'}>{row.newNo}</span>
+        <span className={'bslx-diffview-cell'} data-side={'new'} title={row.newText}>{`${prefix}${row.newText}`}</span>
+      </div>
+    )
+  }
+  return (
+    <>
+      {row.oldNo === null ? null : (
+        <div className={'bslx-diffview-row'} data-kind={'del'}>
+          <span className={'bslx-diffview-no'}>{row.oldNo}</span>
+          <span className={'bslx-diffview-no'} />
+          <span className={'bslx-diffview-cell'} data-side={'old'} title={row.oldText}>{`- ${row.oldText}`}</span>
+        </div>
+      )}
+      {row.newNo === null ? null : (
+        <div className={'bslx-diffview-row'} data-kind={row.kind === 'add' ? 'add' : 'chg'}>
+          <span className={'bslx-diffview-no'} />
+          <span className={'bslx-diffview-no'}>{row.newNo}</span>
+          <span className={'bslx-diffview-cell'} data-side={'new'} title={row.newText}>{`+ ${row.newText}`}</span>
+        </div>
+      )}
+    </>
+  )
+}
+
+/**
+ * Side-by-side comparison of one changed file: `HEAD` on the left, the working
+ * copy on the right, with the removed line and the line that replaced it sharing
+ * a row — the arrangement VS Code uses, which is what makes a change readable.
+ *
+ * The diff is computed here from the two texts the host returned, so switching to
+ * another file does not need a second request and the same `diffLines` that marks
+ * the editor is used for the window.
+ *
+ * @param {object} props - panel props.
+ * @param {{ path: string, loading: boolean, error: string | null, data: object | null }} props.view - one `/git/diff` answer.
+ * @param {() => void} props.onClose - close the comparison and return to the editor.
+ * @param {() => void} props.onOpenFile - open the working copy in the editor.
+ * @param {() => void} props.onRefresh - re-read both sides.
+ */
+export function DiffView({ view, onClose, onOpenFile, onRefresh }) {
+  const data = view.data
+  const hostRef = useRef(null)
+  /** Narrow columns get the unified form: two text columns would show ~20 chars each. */
+  const [narrow, setNarrow] = useState(false)
+  // Measure before the first paint, so a narrow column never flashes the
+  // two-column form; the observer keeps it right when the panel is resized.
+  useBrowserLayoutEffect(() => {
+    const host = hostRef.current
+    if (host === null) return
+    const width = host.getBoundingClientRect().width
+    if (width > 0) setNarrow(width < DIFF_SPLIT_MIN_WIDTH)
+  }, [data])
+  useEffect(() => {
+    const host = hostRef.current
+    if (host === null || typeof ResizeObserver === 'undefined') return undefined
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? 0
+      setNarrow(width > 0 && width < DIFF_SPLIT_MIN_WIDTH)
+    })
+    observer.observe(host)
+    return () => observer.disconnect()
+  }, [data])
+  const unsupported = data !== null && data.available === true && (
+    data.base?.binary === true
+    || data.base?.tooLarge === true
+    || data.current?.binary === true
+    || data.current?.tooLarge === true
+  )
+  const diff = useMemo(() => {
+    if (data === null || data.available !== true || unsupported) return null
+    const before = data.base?.text === null || data.base?.text === undefined ? '' : data.base.text
+    const after = data.current?.text === null || data.current?.text === undefined ? '' : data.current.text
+    return diffLines(before, after)
+  }, [data, unsupported])
+  const rows = useMemo(() => (diff === null ? [] : diffRows(diff.hunks)), [diff])
+  const shown = rows.slice(0, DIFF_ROWS_LIMIT)
+
+  return (
+    <div className={'bslx-diffview'} data-bslx-diffview={'true'} ref={hostRef}>
+      <div className={'bslx-diffview-head'}>
+        <span className={'bslx-diffview-path'} title={view.path}>{view.path}</span>
+        {diff === null ? null : (
+          <span className={'bslx-diff-stat'}>
+            <span className={'bslx-diff-minus'}>−{diff.removedCount}</span>
+            <span className={'bslx-diff-plus'}>+{diff.addedCount}</span>
+          </span>
+        )}
+        {data?.head ? <span className={'bslx-diffview-head-commit'} title={'Версия для сравнения — HEAD'}>{data.head}</span> : null}
+        <button
+          type={'button'}
+          className={'bslx-btn'}
+          title={'Открыть рабочую копию в редакторе'}
+          onClick={onOpenFile}
+          disabled={data === null || data.current?.exists !== true}
+        >
+          Открыть
+        </button>
+        <button type={'button'} className={'bslx-icon'} title={'Перечитать файл и HEAD'} onClick={onRefresh}>⟳</button>
+        <button type={'button'} className={'bslx-icon'} title={'Закрыть сравнение'} aria-label={'Закрыть сравнение'} onClick={onClose}>×</button>
+      </div>
+      {view.error === null ? null : <div className={'bslx-error'}>{view.error}</div>}
+      {view.loading ? <div className={'bslx-hint'}>Сравниваю с HEAD…</div> : null}
+      {data !== null && data.available === false ? (
+        <div className={'bslx-hint'}>{data.reason ?? 'git недоступен для этого корня'}</div>
+      ) : null}
+      {unsupported ? (
+        <div className={'bslx-hint'}>
+          Файл не сравнить построчно: он двоичный или больше лимита редактора. Откройте его во внешнем git-клиенте.
+        </div>
+      ) : null}
+      {diff !== null && diff.changed === false ? <div className={'bslx-hint'}>Файл совпадает с HEAD</div> : null}
+      {diff !== null && diff.changed ? (
+        <div className={'bslx-diffview-body'} data-layout={narrow ? 'unified' : 'split'}>
+          {shown.map((row, index) => (
+            row.kind === 'hunk' ? (
+              <div key={index} className={'bslx-diffview-hunk'}>{row.text}</div>
+            ) : narrow ? (
+              <UnifiedRow key={index} row={row} />
+            ) : (
+              <SplitRow key={index} row={row} />
+            )
+          ))}
+          {rows.length > shown.length ? (
+            <div className={'bslx-hint'}>… сравнение обрезано: {rows.length - shown.length} строк не показаны</div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   )
 }

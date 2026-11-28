@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -222,5 +222,84 @@ test('objects route answers with 1C objects and their modules', async () => {
     assert.deepEqual(body.objects[0].modules, ['Catalogs/Товары/ManagerModule.bsl'])
   } finally {
     close()
+  }
+})
+
+test('POST /file keeps BOM and CRLF and refuses a stale version', async () => {
+  const root = fixture()
+  const handler = createHandler({ getRoots: () => [root], getConfig: () => ({ roots: [root], enforcement: 'strict' }) })
+  const server = createServer((req, res) => void handler(req, res))
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/dsh-1c-explorer/api`
+  const rel = 'CommonModules/Модуль.bsl'
+  const absolute = join(root, 'CommonModules', 'Модуль.bsl')
+  const post = (body) => fetch(`${base}/file`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  try {
+    const file = await (await fetch(`${base}/file?path=${encodeURIComponent(rel)}`)).json()
+    assert.equal(file.bom, true)
+
+    // The browser sends CodeMirror's LF text; the file must keep its own CRLF + BOM.
+    const saved = await (await post({
+      path: rel,
+      text: 'Процедура Тест()\n\tСообщить("новое");\nКонецПроцедуры\n',
+      expectHash: file.hash,
+    })).json()
+    assert.equal(saved.ok, true)
+    assert.equal(saved.bom, true)
+    assert.equal(saved.eol, '\r\n')
+    assert.equal(saved.lines, 4)
+    assert.equal(saved.outline.methods[0].name, 'Тест')
+    assert.notEqual(saved.hash, file.hash)
+
+    const onDisk = readFileSync(absolute, 'utf8')
+    assert.equal(onDisk.startsWith('\ufeff'), true)
+    assert.match(onDisk, /Сообщить\("новое"\)/)
+    assert.equal(onDisk.replace(/\r\n/g, '').includes('\n'), false, 'ни одной одиночной LF после сохранения')
+
+    // The file changed under the editor: the old hash is refused, force wins.
+    writeFileSync(absolute, 'изменено извне\r\n', 'utf8')
+    const stale = await post({ path: rel, text: 'моё\n', expectHash: file.hash })
+    assert.equal(stale.status, 409)
+    assert.equal((await stale.json()).code, 'FILE_CHANGED')
+    const forced = await (await post({ path: rel, text: 'поверх\n', expectHash: file.hash, force: true })).json()
+    assert.equal(forced.ok, true)
+    assert.equal(readFileSync(absolute, 'utf8'), 'поверх\r\n')
+
+    // Path policy and body validation still apply to the user's own writes.
+    const escape = await post({ path: '../escape.bsl', text: 'x' })
+    assert.equal(escape.status, 400)
+    assert.equal(existsSync(join(root, '..', 'escape.bsl')), false)
+    assert.equal((await post({ path: rel })).status, 400)
+    assert.equal((await post({ text: 'x' })).status, 400)
+  } finally {
+    server.close()
+  }
+})
+
+test('git routes answer when the root is not a repository', async () => {
+  const root = fixture()
+  const handler = createHandler({ getRoots: () => [root] })
+  const server = createServer((req, res) => void handler(req, res))
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/dsh-1c-explorer/api`
+  try {
+    const status = await (await fetch(`${base}/git/status`)).json()
+    assert.equal(status.ok, true)
+    assert.equal(status.available, false)
+    assert.match(status.reason, /git/)
+
+    const diff = await (await fetch(`${base}/git/diff?path=${encodeURIComponent('CommonModules/Модуль.bsl')}`)).json()
+    assert.equal(diff.ok, true)
+    assert.equal(diff.available, false)
+
+    // The path is still checked even though git cannot answer for this root.
+    const escape = await fetch(`${base}/git/diff?path=${encodeURIComponent('../passwd')}`)
+    assert.equal(escape.status, 400)
+  } finally {
+    server.close()
   }
 })
