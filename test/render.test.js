@@ -106,15 +106,22 @@ test('the sidebar layout renders the compact tree pane', renderOpts, () => {
   assert.doesNotMatch(html, /Выбери модуль в дереве слева/)
 })
 
-test('the right-panel wrapper renders the explorer in its sidebar layout', renderOpts, async () => {
-  const sidebar = await compileSidebarTab()
-  const html = renderToStaticMarkup(createElement(sidebar.ExplorerSidebarTab, { sessionId: 'session-1' }))
+test('the right-panel body renders the explorer in its sidebar layout', renderOpts, async () => {
+  const panel = await compileRightPanelTab()
+  const useTabInfo = () => ({ tab: { visible: true }, panel: { id: 'pane-1' } })
+  const html = renderToStaticMarkup(
+    createElement(panel.ExplorerRightPanelTab, { sessionId: 'session-1', useTabInfo }),
+  )
   assert.match(html, /class="bslx-root bslx-root-sb"/)
   assert.match(html, /data-bslx-pane="tree"/)
   // An icon is a real SVG, not a text placeholder.
-  const icon = renderToStaticMarkup(createElement(sidebar.ExplorerIcon, { size: 18 }))
+  const icon = renderToStaticMarkup(createElement(panel.ExplorerIcon, { size: 18 }))
   assert.match(icon, /<svg[^>]*width="18"/)
-  assert.match(sidebar.ExplorerSidebarTab.name, /ExplorerSidebarTab/)
+  // The tab type's guide entry points at the same implementation.
+  const definition = panel.rightPanelTabDefinition()
+  assert.equal(definition.id, panel.RIGHT_PANEL_TAB_ID)
+  assert.equal(definition.kind, '1c-explorer')
+  assert.equal(definition.guide[0].icon, panel.ExplorerIcon)
 })
 
 test('the diff and settings panels render their content', renderOpts, async () => {
@@ -148,12 +155,12 @@ test('the diff and settings panels render their content', renderOpts, async () =
   assert.match(settingsHtml, /<option value="vscode-dark" selected="">/)
 })
 
-/** Compile the right-panel wrapper (it renders the same explorer) the same way. */
-async function compileSidebarTab() {
+/** Compile the right-panel tab type (it renders the same explorer) the same way. */
+async function compileRightPanelTab() {
   prepareOutDir()
-  const outfile = join(mkdtempSync(join(OUT_DIR, 'sidebar-')), 'sidebar.mjs')
+  const outfile = join(mkdtempSync(join(OUT_DIR, 'right-panel-')), 'right-panel.mjs')
   await build({
-    entryPoints: [join(ROOT, 'plugin/client/SidebarTab.jsx')],
+    entryPoints: [join(ROOT, 'plugin/client/RightPanelTab.jsx')],
     outfile,
     bundle: true,
     format: 'esm',
