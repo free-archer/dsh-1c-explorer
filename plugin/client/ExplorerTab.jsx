@@ -32,6 +32,25 @@ const treeKey = (rootIndex, path) => `${rootIndex}::${path}`
 /** How often the open module is checked for external changes. */
 const STALE_POLL_MS = 8000
 
+/**
+ * Which surface last published the "current editor target" per Session. The
+ * conversation tab and the right-panel tab can be mounted at once, so only the
+ * owner may clear the target — otherwise opening an empty panel would wipe the
+ * selection the other surface just announced.
+ */
+const focusOwners = new Map()
+
+/**
+ * Best-effort clipboard copy. The right panel may have no composer to deliver
+ * into, so the composed request is copied instead of being lost.
+ * @param {string} text - the request text.
+ * @returns {Promise<boolean>} whether the browser accepted the write.
+ */
+function copyText(text) {
+  if (typeof navigator === 'undefined' || navigator.clipboard === undefined) return Promise.resolve(false)
+  return navigator.clipboard.writeText(text).then(() => true, () => false)
+}
+
 /** One tree row. */
 function TreeNode({ entry, depth, activePath, expanded, rootIndex = 0, onToggle, onOpen }) {
   const isDir = entry.kind === 'dir'
@@ -327,12 +346,20 @@ export function ObjectTree({ result, busy, error, query, openKeys, onToggle, onO
 }
 
 /**
- * The tab body.
+ * The explorer body. Two layouts share one state machine:
+ *
+ * - `tab` (default) — the three-column `conversation.view` tab: tree, editor and
+ *   the method outline side by side.
+ * - `sidebar` — the same explorer docked in the right panel (dsh-better-sidebar),
+ *   where a single narrow column switches between the tree and the editor.
  * @param {object} props - slot props.
  * @param {string} props.sessionId - current session.
  * @param {{ setDraft: Function, submit: Function }} [props.inputActions] - composer actions.
+ * @param {'tab' | 'sidebar'} [props.layout] - rendering surface.
+ * @param {boolean} [props.visible] - whether the surface is on screen (parked right-panel tabs stop polling and stop claiming the focus target).
  */
-export function ExplorerTab({ sessionId, inputActions }) {
+export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible = true }) {
+  const isSidebar = layout === 'sidebar'
   const [roots, setRoots] = useState([])
   const [activeRoot, setActiveRoot] = useState(0)
   const [listings, setListings] = useState(() => new Map())
@@ -362,10 +389,17 @@ export function ExplorerTab({ sessionId, inputActions }) {
   const menuRef = useRef(null)
   const editorHost = useRef(null)
   const editorView = useRef(null)
+  /** Identity of this surface in `focusOwners`. */
+  const focusOwner = useRef(null)
+  focusOwner.current ??= Symbol('bslx-focus')
   /** Where the floating "ask the agent" button sits, in editor-wrap coordinates. */
   const [anchor, setAnchor] = useState(null)
   /** Where the right-click menu sits, in editor-wrap coordinates. */
   const [menu, setMenu] = useState(null)
+  /** Sidebar layout only: which column is on screen. */
+  const [pane, setPane] = useState('tree')
+  /** Sidebar layout only: whether the method outline drawer is open. */
+  const [outlineOpen, setOutlineOpen] = useState(false)
 
   /** Load the roots, the config and the top-level listing once per session. */
   const bootstrap = useCallback(async () => {
@@ -493,6 +527,7 @@ export function ExplorerTab({ sessionId, inputActions }) {
       setError(null)
       setNotice(null)
       setDiff(null)
+      if (isSidebar) setPane('code')
       try {
         applyDocument(await apiGet('/file', { sessionId, root: roots[activeRoot]?.path, path }), focusLine)
       } catch (cause) {
@@ -501,7 +536,7 @@ export function ExplorerTab({ sessionId, inputActions }) {
         setError(cause instanceof Error ? cause.message : String(cause))
       }
     },
-    [applyDocument, activeRoot, roots, sessionId],
+    [applyDocument, activeRoot, isSidebar, roots, sessionId],
   )
 
   /**
@@ -588,7 +623,7 @@ export function ExplorerTab({ sessionId, inputActions }) {
 
   /** Poll the open module's mtime so an agent edit does not go unnoticed. */
   useEffect(() => {
-    if (activePath === null || baseline === null) return undefined
+    if (!visible || activePath === null || baseline === null) return undefined
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void apiGet('/stat', { sessionId, root: roots[activeRoot]?.path, path: activePath })
@@ -598,7 +633,7 @@ export function ExplorerTab({ sessionId, inputActions }) {
         .catch(() => {})
     }, STALE_POLL_MS)
     return () => clearInterval(timer)
-  }, [activePath, activeRoot, baseline, roots, sessionId])
+  }, [activePath, activeRoot, baseline, roots, sessionId, visible])
 
   /** The method that contains the current selection, if any. */
   const containingMethod = useMemo(() => {
@@ -645,11 +680,18 @@ export function ExplorerTab({ sessionId, inputActions }) {
 
   /** Tell the host which fragment the user is looking at. */
   useEffect(() => {
-    if (sessionId === undefined) return undefined
+    // A parked right-panel tab must not keep overwriting the target of the
+    // surface the user actually sees.
+    if (!visible || sessionId === undefined) return undefined
+    const owner = focusOwner.current
     if (target === null) {
-      void apiDelete('/focus', { sessionId }).catch(() => {})
+      if (focusOwners.get(sessionId) === owner) {
+        focusOwners.delete(sessionId)
+        void apiDelete('/focus', { sessionId }).catch(() => {})
+      }
       return undefined
     }
+    focusOwners.set(sessionId, owner)
     const timer = setTimeout(() => {
       void apiPost('/focus', {
         sessionId,
@@ -667,9 +709,17 @@ export function ExplorerTab({ sessionId, inputActions }) {
       }).catch(() => {})
     }, 250)
     return () => clearTimeout(timer)
-  }, [target, sessionId])
+  }, [target, sessionId, visible])
 
-  useEffect(() => () => { void apiDelete('/focus', { sessionId }).catch(() => {}) }, [sessionId])
+  useEffect(
+    () => () => {
+      const owner = focusOwner.current
+      if (sessionId === undefined || focusOwners.get(sessionId) !== owner) return
+      focusOwners.delete(sessionId)
+      void apiDelete('/focus', { sessionId }).catch(() => {})
+    },
+    [sessionId],
+  )
 
   /** Pick a whole method from the outline. */
   const pickMethod = useCallback(
@@ -705,11 +755,18 @@ export function ExplorerTab({ sessionId, inputActions }) {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [doc, activeMethod, pickMethod])
 
-  /** Deliver the composed message to the composer. */
+  /**
+   * Deliver the composed message to the composer. Without one (a right-panel tab
+   * whose composer bridge has not attached yet) the request goes to the
+   * clipboard rather than into the void.
+   */
   const deliver = useCallback(
     (text, mode) => {
       if (inputActions === undefined) {
-        setError('Композер недоступен в этой вкладке — скопируй текст запроса вручную')
+        void copyText(text)
+        setError(null)
+        setNotice('Композер этой сессии недоступен — запрос скопирован в буфер обмена, вставь его в поле ввода')
+        setDialogOpen(false)
         return
       }
       inputActions.setDraft(text)
@@ -756,6 +813,249 @@ export function ExplorerTab({ sessionId, inputActions }) {
     [bootstrap, openFile, activePath],
   )
 
+  /** Tree column: code search, object filter and the codebase tree. */
+  const treeBody = (
+    <>
+      <SearchPane sessionId={sessionId} onOpen={(path, line) => void openFile(path, line)} />
+      <ObjectSearchField
+        value={objQuery}
+        busy={objBusy}
+        error={objError}
+        onChange={setObjQuery}
+        onClear={() => setObjQuery('')}
+      />
+      <div className={'bslx-tree'}>
+        {objQuery.trim() !== '' ? (
+          <ObjectTree
+            result={objResult}
+            busy={objBusy}
+            error={objError}
+            query={objQuery.trim()}
+            openKeys={objOpen}
+            onToggle={toggleObject}
+            onOpen={(path, line) => void openFile(path, line)}
+          />
+        ) : (
+          <>
+            {error !== null && doc === null ? <div className={'bslx-error'}>{error}</div> : null}
+            {loading ? <div className={'bslx-hint'}>Загрузка…</div> : null}
+            {(() => {
+              const renderLevel = (parentPath, depth) => {
+                const listing = listings.get(treeKey(activeRoot, parentPath))
+                if (listing === undefined) return null
+                return listing.map((entry) => (
+                  <div key={entry.path}>
+                    <TreeNode
+                      entry={entry}
+                      depth={depth}
+                      activePath={activePath}
+                      expanded={expanded}
+                      rootIndex={activeRoot}
+                      onToggle={toggle}
+                      onOpen={(path) => void openFile(path)}
+                    />
+                    {entry.kind === 'dir' && expanded.has(treeKey(activeRoot, entry.path))
+                      ? renderLevel(entry.path, depth + 1)
+                      : null}
+                  </div>
+                ))
+              }
+              return renderLevel('', 0)
+            })()}
+          </>
+        )}
+      </div>
+    </>
+  )
+
+  /** Editor column: change review, the editor itself and its floating controls. */
+  const editorBody = (
+    <>
+      <DiffPanel diff={diff} onClose={() => setDiff(null)} />
+      <div className={'bslx-editor-wrap'} ref={wrapRef}>
+        <div className={'bslx-editor'} ref={editorHost}>
+          {doc === null ? (
+            error !== null ? (
+              <div className={'bslx-error'}>{error}</div>
+            ) : (
+              <div className={'bslx-hint'}>
+                {isSidebar
+                  ? 'Открой модуль в дереве — вернуться к дереву можно стрелкой ←'
+                  : 'Выбери модуль в дереве слева или найди строку поиском'}
+              </div>
+            )
+          ) : null}
+        </div>
+        {anchor !== null && !dialogOpen && target !== null ? (
+          <SelectionActionButton
+            x={anchor.x}
+            y={anchor.y}
+            title={`Чат: ${target.method ?? 'выделение'} · L${target.startLine}–L${target.endLine}`}
+            onClick={() => {
+              setMenu(null)
+              setDialogOpen(true)
+            }}
+          />
+        ) : null}
+        {menu !== null && target !== null ? (
+          <SelectionMenu
+            x={menu.x}
+            y={menu.y}
+            target={target}
+            containingMethod={containingMethod}
+            containerRef={menuRef}
+            onAsk={() => {
+              setMenu(null)
+              setDialogOpen(true)
+            }}
+            onSelectMethod={() => {
+              setMenu(null)
+              if (containingMethod !== null) pickMethod(containingMethod)
+            }}
+          />
+        ) : null}
+      </div>
+    </>
+  )
+
+  /** Notices, the settings popover and the ask dialog are shared by both layouts. */
+  const statusLines = (
+    <>
+      {notice === null ? null : <div className={'bslx-notice'}>{notice}</div>}
+      {error !== null && doc !== null ? <div className={'bslx-error'}>{error}</div> : null}
+      {settings.open ? (
+        <SettingsPane
+          config={config}
+          busy={settings.busy}
+          error={settings.error}
+          onSave={(patch) => void saveSettings(patch)}
+          onClose={() => setSettings({ open: false, busy: false, error: null })}
+        />
+      ) : null}
+    </>
+  )
+
+  const dialog = dialogOpen && target !== null ? (
+    <AskDialog
+      target={target}
+      enforcement={enforcement}
+      busy={false}
+      onClose={() => setDialogOpen(false)}
+      onDraft={(text) => deliver(text, 'draft')}
+      onSend={(text) => deliver(text, 'send')}
+    />
+  ) : null
+
+  if (isSidebar) {
+    const codePane = pane === 'code'
+    const rootPath = roots[activeRoot]?.path ?? ''
+    return (
+      <div
+        className={'bslx-root bslx-root-sb'}
+        ref={rootRef}
+        data-bslx-palette={palette}
+        data-bslx-pane={codePane ? 'code' : 'tree'}
+      >
+        <div className={'bslx-sb-bar'}>
+          {codePane ? (
+            <button type={'button'} className={'bslx-icon'} title={'К дереву кодовой базы'} onClick={() => setPane('tree')}>
+              ←
+            </button>
+          ) : null}
+          <span className={'bslx-sb-title'} title={codePane ? (doc?.path ?? '') : rootPath}>
+            {codePane ? (
+              doc === null ? 'Модуль' : moduleLabel(doc.path)
+            ) : (
+              <>
+                <strong>1C</strong>
+                {roots.length > 1 ? (
+                  <select
+                    className={'bslx-root-select'}
+                    value={String(activeRoot)}
+                    title={'Корень кодовой базы'}
+                    onChange={(event) => switchRoot(Number(event.target.value))}
+                  >
+                    {roots.map((root, index) => (
+                      <option key={root.path} value={String(index)}>{root.path}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className={'bslx-sb-sub'}>{rootPath === '' ? 'корень не найден' : rootPath.split('/').filter(Boolean).pop()}</span>
+                )}
+              </>
+            )}
+          </span>
+          {codePane ? (
+            <>
+              {stale ? (
+                <button
+                  type={'button'}
+                  className={'bslx-btn bslx-btn-warn'}
+                  title={'Файл изменился на диске — показать'}
+                  onClick={() => void refreshFile()}
+                >
+                  ↻
+                </button>
+              ) : null}
+              <button
+                type={'button'}
+                className={'bslx-icon'}
+                title={'Перечитать файл и показать изменения'}
+                onClick={() => void refreshFile()}
+                disabled={activePath === null}
+              >
+                ⟳
+              </button>
+              <button
+                type={'button'}
+                className={'bslx-icon'}
+                data-active={outlineOpen ? 'true' : 'false'}
+                title={'Оглавление методов'}
+                onClick={() => setOutlineOpen((open) => !open)}
+                disabled={doc === null}
+              >
+                ☰
+              </button>
+              {target === null ? null : (
+                <button
+                  type={'button'}
+                  className={'bslx-btn bslx-btn-primary'}
+                  title={`Чат: ${target.method ?? 'выделение'} · L${target.startLine}–L${target.endLine}`}
+                  onClick={() => setDialogOpen(true)}
+                >
+                  Чат
+                </button>
+              )}
+            </>
+          ) : (
+            <button type={'button'} className={'bslx-icon'} title={'Обновить дерево'} onClick={() => void bootstrap()}>
+              ⟳
+            </button>
+          )}
+          <button
+            type={'button'}
+            className={'bslx-icon'}
+            title={'Настройки плагина'}
+            onClick={() => setSettings({ open: !settings.open, busy: false, error: null })}
+          >
+            ⚙
+          </button>
+        </div>
+        {statusLines}
+        {codePane && outlineOpen && doc !== null ? (
+          <div className={'bslx-sb-outline'}>
+            <OutlinePane outline={doc.outline ?? null} activeMethod={activeMethod} onPick={pickMethod} />
+          </div>
+        ) : null}
+        <div className={'bslx-sb-body'}>
+          <div className={'bslx-side bslx-sb-tree'}>{treeBody}</div>
+          <div className={'bslx-main bslx-sb-code'}>{editorBody}</div>
+        </div>
+        {dialog}
+      </div>
+    )
+  }
+
   return (
     <div className={'bslx-root'} ref={rootRef} data-bslx-palette={palette}>
       <div className={'bslx-side'}>
@@ -777,55 +1077,7 @@ export function ExplorerTab({ sessionId, inputActions }) {
           )}
           <button type={'button'} className={'bslx-icon'} title={'Обновить'} onClick={() => void bootstrap()}>⟳</button>
         </div>
-        <SearchPane sessionId={sessionId} onOpen={(path, line) => void openFile(path, line)} />
-        <ObjectSearchField
-          value={objQuery}
-          busy={objBusy}
-          error={objError}
-          onChange={setObjQuery}
-          onClear={() => setObjQuery('')}
-        />
-        <div className={'bslx-tree'}>
-          {objQuery.trim() !== '' ? (
-            <ObjectTree
-              result={objResult}
-              busy={objBusy}
-              error={objError}
-              query={objQuery.trim()}
-              openKeys={objOpen}
-              onToggle={toggleObject}
-              onOpen={(path, line) => void openFile(path, line)}
-            />
-          ) : (
-            <>
-              {error !== null && doc === null ? <div className={'bslx-error'}>{error}</div> : null}
-              {loading ? <div className={'bslx-hint'}>Загрузка…</div> : null}
-              {(() => {
-                const renderLevel = (parentPath, depth) => {
-                  const listing = listings.get(treeKey(activeRoot, parentPath))
-                  if (listing === undefined) return null
-                  return listing.map((entry) => (
-                    <div key={entry.path}>
-                      <TreeNode
-                        entry={entry}
-                        depth={depth}
-                        activePath={activePath}
-                        expanded={expanded}
-                        rootIndex={activeRoot}
-                        onToggle={toggle}
-                        onOpen={(path) => void openFile(path)}
-                      />
-                      {entry.kind === 'dir' && expanded.has(treeKey(activeRoot, entry.path))
-                        ? renderLevel(entry.path, depth + 1)
-                        : null}
-                    </div>
-                  ))
-                }
-                return renderLevel('', 0)
-              })()}
-            </>
-          )}
-        </div>
+        {treeBody}
       </div>
 
       <div className={'bslx-main'}>
@@ -870,67 +1122,15 @@ export function ExplorerTab({ sessionId, inputActions }) {
             ⚙
           </button>
         </div>
-        {notice === null ? null : <div className={'bslx-notice'}>{notice}</div>}
-        {error !== null && doc !== null ? <div className={'bslx-error'}>{error}</div> : null}
-        {settings.open ? (
-          <SettingsPane
-            config={config}
-            busy={settings.busy}
-            error={settings.error}
-            onSave={(patch) => void saveSettings(patch)}
-            onClose={() => setSettings({ open: false, busy: false, error: null })}
-          />
-        ) : null}
-        <DiffPanel diff={diff} onClose={() => setDiff(null)} />
-        <div className={'bslx-editor-wrap'} ref={wrapRef}>
-          <div className={'bslx-editor'} ref={editorHost}>
-            {doc === null ? <div className={'bslx-hint'}>Выбери модуль в дереве слева или найди строку поиском</div> : null}
-          </div>
-          {anchor !== null && !dialogOpen && target !== null ? (
-            <SelectionActionButton
-              x={anchor.x}
-              y={anchor.y}
-              title={`Чат: ${target.method ?? 'выделение'} · L${target.startLine}–L${target.endLine}`}
-              onClick={() => {
-                setMenu(null)
-                setDialogOpen(true)
-              }}
-            />
-          ) : null}
-          {menu !== null && target !== null ? (
-            <SelectionMenu
-              x={menu.x}
-              y={menu.y}
-              target={target}
-              containingMethod={containingMethod}
-              containerRef={menuRef}
-              onAsk={() => {
-                setMenu(null)
-                setDialogOpen(true)
-              }}
-              onSelectMethod={() => {
-                setMenu(null)
-                if (containingMethod !== null) pickMethod(containingMethod)
-              }}
-            />
-          ) : null}
-        </div>
+        {statusLines}
+        {editorBody}
       </div>
 
       <div className={'bslx-outline-pane'}>
         <OutlinePane outline={doc?.outline ?? null} activeMethod={activeMethod} onPick={pickMethod} />
       </div>
 
-      {dialogOpen && target !== null ? (
-        <AskDialog
-          target={target}
-          enforcement={enforcement}
-          busy={false}
-          onClose={() => setDialogOpen(false)}
-          onDraft={(text) => deliver(text, 'draft')}
-          onSend={(text) => deliver(text, 'send')}
-        />
-      ) : null}
+      {dialog}
     </div>
   )
 }

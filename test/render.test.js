@@ -87,6 +87,36 @@ test('the tab renders with a session and no composer actions', renderOpts, () =>
   assert.doesNotMatch(html, />Чат</, 'без открытого файла цели ещё нет')
 })
 
+test('the sidebar layout renders the compact tree pane', renderOpts, () => {
+  const html = renderToStaticMarkup(createElement(tab.ExplorerTab, { sessionId: 'session-1', layout: 'sidebar' }))
+  assert.match(html, /class="bslx-root bslx-root-sb"/)
+  assert.match(html, /data-bslx-pane="tree"/)
+  // The toolbar owns the root label and the pane controls of the narrow column.
+  assert.match(html, /1C/)
+  assert.match(html, /Обновить дерево/)
+  assert.match(html, /Настройки плагина/)
+  // The tree pane keeps both searches and the tree itself.
+  assert.match(html, /Поиск по кодовой базе/)
+  assert.match(html, /Объекты 1С/)
+  // The editor pane is mounted but hidden by the pane switch, not unmounted.
+  assert.match(html, /bslx-sb-code/)
+  assert.match(html, /Открой модуль в дереве/)
+  // The three-column tab chrome stays out of the sidebar layout.
+  assert.doesNotMatch(html, /bslx-outline-pane/)
+  assert.doesNotMatch(html, /Выбери модуль в дереве слева/)
+})
+
+test('the right-panel wrapper renders the explorer in its sidebar layout', renderOpts, async () => {
+  const sidebar = await compileSidebarTab()
+  const html = renderToStaticMarkup(createElement(sidebar.ExplorerSidebarTab, { sessionId: 'session-1' }))
+  assert.match(html, /class="bslx-root bslx-root-sb"/)
+  assert.match(html, /data-bslx-pane="tree"/)
+  // An icon is a real SVG, not a text placeholder.
+  const icon = renderToStaticMarkup(createElement(sidebar.ExplorerIcon, { size: 18 }))
+  assert.match(icon, /<svg[^>]*width="18"/)
+  assert.match(sidebar.ExplorerSidebarTab.name, /ExplorerSidebarTab/)
+})
+
 test('the diff and settings panels render their content', renderOpts, async () => {
   const panels = await compilePanels()
   const diff = { changed: true, removedCount: 1, addedCount: 2, hunks: [{ startLine: 12, removed: ['старая строка'], added: ['новая строка', 'ещё строка'], truncated: false }] }
@@ -117,6 +147,24 @@ test('the diff and settings panels render their content', renderOpts, async () =
   assert.match(settingsHtml, /<option value="light">/)
   assert.match(settingsHtml, /<option value="vscode-dark" selected="">/)
 })
+
+/** Compile the right-panel wrapper (it renders the same explorer) the same way. */
+async function compileSidebarTab() {
+  prepareOutDir()
+  const outfile = join(mkdtempSync(join(OUT_DIR, 'sidebar-')), 'sidebar.mjs')
+  await build({
+    entryPoints: [join(ROOT, 'plugin/client/SidebarTab.jsx')],
+    outfile,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node20'],
+    jsx: 'automatic',
+    external: EXTERNAL,
+    logLevel: 'silent',
+  })
+  return import(pathToFileURL(outfile).href)
+}
 
 /** Compile the panels module the same way. */
 async function compilePanels() {

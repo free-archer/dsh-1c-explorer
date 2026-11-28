@@ -1,9 +1,11 @@
 /**
  * dsh-1c-explorer — browser half entry.
  *
- * Registers one stylesheet and one `conversation.view` tab ("1C"). The tab gets
- * the session id and the composer's `inputActions` from the slot contract, which
- * is exactly what the "ask the agent about this fragment" flow needs.
+ * Registers the stylesheet, one `conversation.view` tab ("1C"), and — when
+ * dsh-better-sidebar is installed — the same explorer as a tab in the right
+ * panel. The Conversation tab gets the session id and the composer's
+ * `inputActions` from its slot contract; the right-panel tab borrows the same
+ * composer through an invisible `conversation.composer.dock` entry.
  *
  * Bundled by `scripts/build.mjs` into `lib/client.js` in the `__ModuleLoader__`
  * wire format DSH serves at `/plugins/dsh-1c-explorer/client.js`.
@@ -12,223 +14,15 @@
  */
 
 import { ExplorerTab } from './ExplorerTab.jsx'
-
-/** Stylesheet, removed with the plugin fiber. Colours come from DSH alias tokens. */
-const CSS = `
-.bslx-root { display: flex; flex: 1 1 auto; min-height: 0; height: 100%; overflow: hidden; position: relative;
-  font-family: var(--dsw-font-family, system-ui, sans-serif); color: var(--dsw-alias-label-primary); }
-
-/* ---- left column: tree + search ---- */
-.bslx-side { width: 320px; flex: none; display: flex; flex-direction: column; min-height: 0;
-  border-right: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); }
-.bslx-side-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1); font-size: 12px; }
-.bslx-side-head strong { font-weight: 600; letter-spacing: .04em; }
-.bslx-root-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--dsw-alias-label-secondary); font-size: 11px; }
-.bslx-root-select { flex: 1; min-width: 0; height: 24px; font: inherit; font-size: 11px; border-radius: 6px;
-  border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-base);
-  color: var(--dsw-alias-label-secondary); outline: none; max-width: 200px; }
-.bslx-icon { appearance: none; border: none; background: transparent; color: var(--dsw-alias-label-secondary);
-  cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 4px; }
-.bslx-icon:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
-
-.bslx-search { border-bottom: 1px solid var(--dsw-alias-border-l1); padding: 8px 10px; display: flex;
-  flex-direction: column; gap: 6px; max-height: 34%; overflow: auto; }
-.bslx-search-head { font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
-  color: var(--dsw-alias-label-secondary); }
-.bslx-search-row { display: flex; gap: 6px; }
-.bslx-input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; border-radius: 6px; font: inherit; font-size: 12px;
-  border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-base);
-  color: var(--dsw-alias-label-primary); outline: none; }
-.bslx-input:focus { border-color: var(--dsw-alias-brand-primary); }
-.bslx-search-results { display: flex; flex-direction: column; gap: 2px; }
-.bslx-hit { appearance: none; border: none; background: transparent; color: inherit; font: inherit; font-size: 11.5px;
-  text-align: left; padding: 3px 4px; border-radius: 4px; cursor: pointer; display: grid;
-  grid-template-columns: 1fr auto; gap: 0 6px; align-items: baseline; }
-.bslx-hit:hover { background: var(--dsw-alias-bg-layer-2); }
-.bslx-hit-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-secondary); }
-.bslx-hit-line { color: var(--dsw-alias-brand-primary); font-variant-numeric: tabular-nums; }
-.bslx-hit-text { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-family: var(--dsw-font-family-mono, monospace); color: var(--dsw-alias-label-secondary); opacity: .85; }
-
-.bslx-objects { display: flex; flex-direction: column; }
-.bslx-obj-group { display: flex; flex-direction: column; }
-.bslx-obj-group-head { display: flex; align-items: baseline; gap: 6px; padding: 6px 10px 2px;
-  font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
-  color: var(--dsw-alias-label-secondary); }
-.bslx-obj-group-count { font-weight: 400; opacity: .7; }
-.bslx-obj-row { font-weight: 600; }
-.bslx-obj-tech { margin-left: 4px; font-size: 10.5px; color: var(--dsw-alias-label-secondary); }
-.bslx-obj-mod-row { font-size: 11.5px; color: var(--dsw-alias-label-secondary); }
-.bslx-obj-mod-row:hover { color: var(--dsw-alias-label-primary); }
-
-.bslx-tree { flex: 1; overflow: auto; padding: 4px 0; font-size: 12.5px; }
-.bslx-node { display: flex; align-items: center; gap: 4px; padding: 2px 8px; cursor: pointer;
-  white-space: nowrap; border: none; background: transparent; color: inherit; font: inherit;
-  width: 100%; text-align: left; }
-.bslx-node:hover { background: var(--dsw-alias-bg-layer-2); }
-.bslx-node[data-active="true"] { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
-.bslx-node[data-kind="dir"] { color: var(--dsw-alias-label-secondary); }
-.bslx-caret { width: 12px; flex: none; opacity: .7; }
-.bslx-name { overflow: hidden; text-overflow: ellipsis; }
-
-/* ---- center column: toolbar + editor ---- */
-.bslx-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.bslx-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12px;
-  color: var(--dsw-alias-label-secondary); border-bottom: 1px solid var(--dsw-alias-border-l1); }
-.bslx-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-family: var(--dsw-font-family-mono, monospace); }
-.bslx-target { padding: 2px 8px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-primary); font-size: 11.5px; white-space: nowrap; }
-.bslx-editor-wrap { flex: 1; min-height: 0; display: flex; position: relative; }
-.bslx-editor { flex: 1; min-height: 0; overflow: hidden; display: flex; }
-.bslx-editor > .cm-editor { flex: 1; min-height: 0; }
-.bslx-editor > .bslx-hint { padding: 24px; }
-
-/* ---- syntax palettes -------------------------------------------------------
-   The default palette ("dsh") sets nothing: the editor inherits the theme's shiki
-   tokens and follows light/dark with the rest of the shell. A named palette only
-   overrides the code colours; chrome keeps using DSH alias tokens. */
-.bslx-root[data-bslx-palette="contrast"] {
-  --bslx-comment: #8b949e;
-  --bslx-string: #7ee787;
-  --bslx-date: #d2a8ff;
-  --bslx-number: #79c0ff;
-  --bslx-keyword: #ff7b72;
-  --bslx-annotation: #ffa657;
-  --bslx-preprocessor: #f0883e;
-  --bslx-punct: #c9d1d9;
-}
-.bslx-root[data-bslx-palette="vscode-dark"] {
-  --bslx-comment: #6a9955;
-  --bslx-string: #ce9178;
-  --bslx-date: #b5cea8;
-  --bslx-number: #b5cea8;
-  --bslx-keyword: #569cd6;
-  --bslx-annotation: #dcdcaa;
-  --bslx-preprocessor: #c586c0;
-  --bslx-punct: #d4d4d4;
-}
-.bslx-root[data-bslx-palette="light"] {
-  --bslx-comment: #6a737d;
-  --bslx-string: #0a7a34;
-  --bslx-date: #af00db;
-  --bslx-number: #098658;
-  --bslx-keyword: #0033b3;
-  --bslx-annotation: #795e26;
-  --bslx-preprocessor: #af00db;
-  --bslx-punct: #24292f;
-}
-
-/* floating "ask the agent" button beside a live selection */
-.bslx-fab { position: absolute; z-index: 5; height: 26px; padding: 0 10px; border-radius: 999px;
-  border: 1px solid transparent; background: var(--dsw-alias-brand-primary); color: #fff;
-  font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, .28); }
-.bslx-fab:hover { filter: brightness(1.08); }
-
-/* right-click menu over a selection */
-.bslx-menu { position: absolute; z-index: 6; min-width: 220px; display: flex; flex-direction: column;
-  padding: 4px; border-radius: 8px; background: var(--dsw-alias-bg-overlay);
-  border: 1px solid var(--dsw-alias-border-l2); box-shadow: 0 10px 28px rgba(0, 0, 0, .32); }
-.bslx-menu-head { padding: 3px 8px 5px; font-size: 10.5px; color: var(--dsw-alias-label-secondary);
-  border-bottom: 1px solid var(--dsw-alias-border-l1); margin-bottom: 3px; white-space: nowrap;
-  overflow: hidden; text-overflow: ellipsis; max-width: 320px; }
-.bslx-menu-item { appearance: none; border: none; background: transparent; color: var(--dsw-alias-label-primary);
-  font: inherit; font-size: 12px; text-align: left; padding: 6px 8px; border-radius: 6px; cursor: pointer;
-  white-space: nowrap; }
-.bslx-menu-item:hover { background: var(--dsw-alias-bg-layer-2); }
-
-.bslx-notice { margin: 8px 10px 0; padding: 6px 10px; border-radius: 6px; font-size: 12px;
-  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent);
-  color: var(--dsw-alias-state-success-primary); }
-.bslx-error { margin: 8px 10px 0; padding: 6px 10px; border-radius: 6px; font-size: 12px;
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent);
-  color: var(--dsw-alias-state-error-primary); }
-.bslx-hint { padding: 8px 10px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
-
-/* ---- right column: outline ---- */
-.bslx-outline-pane { width: 260px; flex: none; border-left: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-1); overflow: auto; min-height: 0; }
-.bslx-outline { display: flex; flex-direction: column; padding: 4px 0 12px; }
-.bslx-outline-head { padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
-  color: var(--dsw-alias-label-secondary); }
-.bslx-method { appearance: none; border: none; background: transparent; color: inherit; font: inherit; font-size: 12px;
-  display: flex; align-items: center; gap: 6px; padding: 3px 10px; cursor: pointer; text-align: left; width: 100%; }
-.bslx-method:hover { background: var(--dsw-alias-bg-layer-2); }
-.bslx-method[data-active="true"] { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
-.bslx-method-kind { flex: none; width: 14px; text-align: center; opacity: .65; }
-.bslx-method-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bslx-method-lines { flex: none; color: var(--dsw-alias-label-secondary); font-size: 11px;
-  font-variant-numeric: tabular-nums; }
-.bslx-badge { flex: none; font-size: 10px; padding: 0 5px; border-radius: 999px;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent);
-  color: var(--dsw-alias-brand-primary); }
-.bslx-region { flex: none; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: 10px; color: var(--dsw-alias-label-secondary); opacity: .8; }
-
-/* ---- dialog ---- */
-.bslx-modal { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center;
-  background: color-mix(in srgb, #000 45%, transparent); backdrop-filter: blur(1.5px); }
-.bslx-modal-box { width: min(620px, calc(100% - 40px)); display: flex; flex-direction: column; gap: 10px;
-  padding: 14px 16px; border-radius: 12px; background: var(--dsw-alias-bg-overlay);
-  border: 1px solid var(--dsw-alias-border-l2); box-shadow: 0 12px 40px rgba(0,0,0,.35); }
-.bslx-modal-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
-.bslx-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.bslx-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-secondary); font-family: var(--dsw-font-family-mono, monospace); }
-.bslx-chip[data-kind="mode"] { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent);
-  color: var(--dsw-alias-brand-primary); font-family: inherit; }
-.bslx-textarea { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 8px; resize: vertical;
-  border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-base);
-  color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 1.45; outline: none; }
-.bslx-textarea:focus { border-color: var(--dsw-alias-brand-primary); }
-.bslx-modal-actions { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
-.bslx-modal-actions .bslx-hint { flex: 1; padding: 0; }
-
-.bslx-btn { appearance: none; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px;
-  background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px;
-  padding: 4px 10px; cursor: pointer; white-space: nowrap; }
-.bslx-btn:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-2); }
-.bslx-btn:disabled { opacity: .5; cursor: default; }
-.bslx-btn-primary { background: var(--dsw-alias-brand-primary); border-color: transparent; color: #fff; font-weight: 600; }
-.bslx-btn-primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--dsw-alias-brand-primary); }
-.bslx-btn-warn { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 55%, transparent);
-  color: var(--dsw-alias-state-warn-primary); }
-
-/* ---- change review (diff) ---- */
-.bslx-diff { border-bottom: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1);
-  max-height: 38%; display: flex; flex-direction: column; min-height: 0; }
-.bslx-diff-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1); }
-.bslx-diff-head strong { flex: 1; font-weight: 600; }
-.bslx-diff-stat { display: flex; gap: 8px; font-variant-numeric: tabular-nums; font-size: 11.5px; }
-.bslx-diff-minus { color: var(--dsw-alias-state-error-primary); }
-.bslx-diff-plus { color: var(--dsw-alias-state-success-primary); }
-.bslx-diff-body { overflow: auto; padding: 4px 0 8px; }
-.bslx-hunk-head { padding: 2px 10px; font-size: 11px; color: var(--dsw-alias-label-secondary);
-  font-family: var(--dsw-font-family-mono, monospace); }
-.bslx-diff-line { padding: 0 10px; font-family: var(--dsw-font-family-mono, monospace); font-size: 12px;
-  white-space: pre; line-height: 1.5; }
-.bslx-diff-line[data-kind="removed"] { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent);
-  color: var(--dsw-alias-state-error-primary); }
-.bslx-diff-line[data-kind="added"] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent);
-  color: var(--dsw-alias-state-success-primary); }
-
-/* ---- settings popover ---- */
-.bslx-settings { display: flex; flex-direction: column; gap: 10px; padding: 0 10px 10px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); }
-.bslx-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px;
-  color: var(--dsw-alias-label-secondary); }
-.bslx-field select.bslx-input { height: 28px; }
-`
+import { ComposerBridge, ExplorerIcon, ExplorerSidebarTab } from './SidebarTab.jsx'
+import { CSS } from './styles.js'
 
 /** Client services this half needs before it activates. */
 export const inject = ['slots']
 
 /**
- * Register the stylesheet and the conversation-view tab.
+ * Register the stylesheet, the conversation-view tab, and — when
+ * dsh-better-sidebar is installed — the same explorer as a right-panel tab.
  * @param {import('@deepseek-ai/cordis').Context} ctx - client plugin context.
  */
 export function apply(ctx) {
@@ -260,4 +54,39 @@ export function apply(ctx) {
       ),
     'dsh-1c-explorer: conversation view tab',
   )
+
+  // The right-panel tab is not a Conversation view, so it has no `inputActions`
+  // prop. This invisible dock entry lends it the composer of the same Session.
+  ctx.effect(
+    () =>
+      ctx.slots.inject('conversation.composer.dock', () =>
+        ctx.slots.register(
+          {
+            name: 'conversation.composer.dock',
+            id: 'bsl-composer-bridge',
+            order: 90,
+          },
+          (props) => <ComposerBridge sessionId={props.sessionId} inputActions={props.inputActions} />,
+        ),
+      ),
+    'dsh-1c-explorer: composer bridge',
+  )
+
+  // Optional service: in profiles without dsh-better-sidebar this fiber simply
+  // never activates, and the conversation-view tab keeps working on its own.
+  ctx.inject(['betterSidebar'], (panelCtx) => {
+    panelCtx.effect(
+      () =>
+        panelCtx.betterSidebar.registerTab({
+          id: 'bsl-explorer',
+          title: () => '1C Explorer',
+          description: () => 'Дерево кодовой базы 1С: модули, поиск и оглавление методов',
+          icon: (size) => <ExplorerIcon size={size} />,
+          order: 30,
+          single: true,
+          component: ({ scope, visible }) => <ExplorerSidebarTab sessionId={scope.sessionId} visible={visible} />,
+        }),
+      'dsh-1c-explorer: right-panel tab',
+    )
+  })
 }
