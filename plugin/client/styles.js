@@ -233,6 +233,23 @@ export const CSS = `
   color: var(--dsw-alias-state-success-primary); }
 
 
+/* ---- quick-diff state of the open file --------------------------------------
+   Answers "is this module changed?" without leaving the code: amber chip for a
+   changed file (click opens the comparison), muted one for an unchanged file,
+   red warning when HEAD could not be read and the marks are therefore missing. */
+.bslx-qdiff { appearance: none; flex: none; border: 1px solid transparent; border-radius: 999px;
+  background: transparent; font: inherit; font-size: 10.5px; font-weight: 600; padding: 1px 8px;
+  white-space: nowrap; cursor: pointer; font-variant-numeric: tabular-nums; }
+.bslx-qdiff[data-kind="changed"] { color: var(--dsw-alias-state-warn-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, transparent); }
+.bslx-qdiff[data-kind="changed"]:hover { filter: brightness(1.08); }
+.bslx-qdiff[data-kind="clean"] { color: var(--dsw-alias-label-secondary); opacity: .8; cursor: default; }
+.bslx-qdiff[data-kind="warn"] { color: var(--dsw-alias-state-error-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, transparent); }
+.bslx-qdiff[data-kind="warn"]:hover { filter: brightness(1.08); }
+
 /* ---- save state ---- */
 .bslx-dirty { color: var(--dsw-alias-state-warn-primary); font-size: 11px; line-height: 1; }
 .bslx-conflict { display: flex; align-items: center; gap: 8px; margin: 8px 10px 0; padding: 6px 10px;

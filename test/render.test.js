@@ -278,6 +278,16 @@ test('the method outline renders rows, badges and the hide button', renderOpts, 
   assert.match(empty, /Нет открытого модуля/)
 })
 
+test('the quick-diff chip counts added, modified and removed lines', renderOpts, () => {
+  assert.deepEqual(
+    tab.quickDiffSummary({ added: [1, 2], modified: [3], removedAt: [{ line: 4, count: 2 }] }),
+    { changed: true, added: 2, modified: 1, removed: 2 },
+  )
+  assert.deepEqual(tab.quickDiffSummary(undefined), { changed: false, added: 0, modified: 0, removed: 0 })
+  // A zero-line gap is not a change on its own.
+  assert.equal(tab.quickDiffSummary({ added: [], modified: [], removedAt: [{ line: 1, count: 0 }] }).changed, false)
+})
+
 test('changed files and the folders above them get git marks', renderOpts, () => {
   // A changed file marks itself; every ancestor folder takes the most severe kind
   // of its subtree. A deleted file has no row in the tree, so its folder is the

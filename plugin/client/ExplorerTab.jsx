@@ -51,6 +51,21 @@ const STALE_POLL_MS = 8000
 const MARKS_DEBOUNCE_MS = 320
 
 /**
+ * Counts of the quick-diff marks, for the toolbar's "this file changed" chip.
+ * `removed` counts lines that no longer exist, not the gaps.
+ * @param {{ added?: number[], modified?: number[], removedAt?: Array<{ line: number, count: number }> }} marks - quick-diff marks.
+ * @returns {{ changed: boolean, added: number, modified: number, removed: number }} summary.
+ */
+export function quickDiffSummary(marks) {
+  const added = Array.isArray(marks?.added) ? marks.added.length : 0
+  const modified = Array.isArray(marks?.modified) ? marks.modified.length : 0
+  const removed = Array.isArray(marks?.removedAt)
+    ? marks.removedAt.reduce((sum, gap) => sum + (Number.isFinite(gap?.count) ? gap.count : 0), 0)
+    : 0
+  return { changed: added + modified + removed > 0, added, modified, removed }
+}
+
+/**
  * Turn a failed git request into a sentence for the panel.
  *
  * `ROOT_UNKNOWN` means the cached root is no longer one the host allows for this
@@ -153,6 +168,50 @@ export function gitTreeMarks(files) {
     }
   }
   return { files: fileMarks, folders: folderMarks }
+}
+
+/**
+ * Toolbar chip that answers "does THIS file differ from HEAD, and if not, why is
+ * nothing highlighted". A changed file needs a visible way into the comparison;
+ * an unchanged one needs to say so instead of leaving the user guessing.
+ *
+ * @param {object} props - chip props.
+ * @param {{ changed: boolean, added: number, removed: number }} props.summary - quick-diff counts.
+ * @param {boolean} props.problem - the HEAD text could not be read (or the file is changed but has no base).
+ * @param {string | null} props.error - readiness failure text, when known.
+ * @param {() => void} props.onOpen - open the comparison of the current file.
+ * @param {() => void} props.onRetry - re-read the HEAD version.
+ */
+function QuickDiffChip({ summary, problem, error, onOpen, onRetry }) {
+  if (problem) {
+    return (
+      <button
+        type={'button'}
+        className={'bslx-qdiff'}
+        data-kind={'warn'}
+        title={error === null
+          ? 'Не удалось прочитать версию HEAD — подсветка изменений недоступна. Нажмите, чтобы повторить.'
+          : `${error} Нажмите, чтобы повторить.`}
+        onClick={onRetry}
+      >
+        ⚠ нет подсветки
+      </button>
+    )
+  }
+  return (
+    <button
+      type={'button'}
+      className={'bslx-qdiff'}
+      data-kind={summary.changed ? 'changed' : 'clean'}
+      title={summary.changed
+        ? `Файл изменён против HEAD: +${summary.added} / −${summary.removed}. Нажмите, чтобы открыть сравнение.`
+        : 'Файл совпадает с HEAD — изменений нет. Подсветка появится, как только файл изменится.'}
+      onClick={onOpen}
+      disabled={!summary.changed}
+    >
+      {summary.changed ? `изменён +${summary.added} −${summary.removed}` : 'нет изменений'}
+    </button>
+  )
 }
 
 /** One tree row; `change` is the git kind of this exact path (file or folder trail). */
@@ -465,6 +524,10 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   const [docVersion, setDocVersion] = useState(0)
   /** `HEAD` text of the open module; null when git cannot answer (no marks then). */
   const [gitBase, setGitBase] = useState(null)
+  /** Why the `HEAD` text could not be read: the file may have changes we cannot show. */
+  const [gitBaseError, setGitBaseError] = useState(null)
+  /** Marks of the open buffer, also used by the toolbar's "changed" chip. */
+  const [gitMarks, setGitMarks] = useState({ added: [], modified: [], removedAt: [] })
   /** Whether the left column shows the git file list instead of the tree. */
   const [gitOpen, setGitOpen] = useState(false)
   const [gitState, setGitState] = useState({ loading: false, error: null, data: null })
@@ -701,6 +764,8 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     setStale(false)
     setDirty(false)
     setSaveConflict(null)
+    setGitMarks({ added: [], modified: [], removedAt: [] })
+    setGitBaseError(null)
     setSelection({ startLine: focusLine ?? 1, endLine: focusLine ?? 1, empty: true })
     setActiveMethod(null)
   }, [])
@@ -720,15 +785,22 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     async (path, root) => {
       const token = (gitBaseToken.current += 1)
       setGitBase(null)
+      setGitBaseError(null)
       if (path === null || root === undefined) return
       try {
         const body = await withFreshRoot((scope) => apiGet('/git/diff', { sessionId, root: scope, path }))
         if (token !== gitBaseToken.current) return
+        // A binary/large file or a root outside git simply has no line marks; that
+        // is not a failure and must not raise a warning.
         if (body.available !== true || body.base?.binary === true || body.base?.tooLarge === true) return
         const text = body.base?.exists === true && typeof body.base.text === 'string' ? body.base.text : ''
         setGitBase({ path, text })
-      } catch {
-        if (token === gitBaseToken.current) setGitBase(null)
+      } catch (cause) {
+        if (token !== gitBaseToken.current) return
+        // Silently dropping the base was how "the file has changes but nothing is
+        // highlighted" looked from the outside: keep the reason for the toolbar.
+        setGitBase(null)
+        setGitBaseError(describeGitFailure(cause))
       }
     },
     [sessionId, withFreshRoot],
@@ -893,7 +965,9 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     const view = editorView.current
     const base = gitBaseRef.current
     if (view === null || base === null || base.path !== activePath) return
-    applyDiffMarks(view, lineMarks(diffLines(base.text, view.state.doc.toString()).hunks))
+    const marks = lineMarks(diffLines(base.text, view.state.doc.toString()).hunks)
+    applyDiffMarks(view, marks)
+    setGitMarks(marks)
   }, [activePath])
 
   /**
@@ -1086,6 +1160,19 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     const files = data !== null && data.available === true && Array.isArray(data.files) ? data.files : []
     return gitTreeMarks(files)
   }, [gitState.data])
+
+  /** What the toolbar says about the open file (and whether the comparison failed). */
+  const quickDiff = useMemo(() => quickDiffSummary(gitMarks), [gitMarks])
+  const quickDiffProblem = gitBaseError !== null
+    || (gitBase === null && doc !== null && treeChanges.files.has(doc.path))
+
+  /** Open the comparison of the module that is already in the editor. */
+  const openCurrentDiff = useCallback(() => {
+    if (doc === null) return
+    const entry = (gitState.data?.files ?? []).find((file) => file.path === doc.path)
+    setGitOpen(true)
+    void openDiff(entry ?? { path: doc.path, origPath: null })
+  }, [doc, gitState.data, openDiff])
 
   /** The method that contains the current selection, if any. */
   const containingMethod = useMemo(() => {
@@ -1529,6 +1616,15 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
           </span>
           {codePane ? (
             <>
+              {doc !== null && (gitBase !== null || quickDiffProblem) ? (
+                <QuickDiffChip
+                  summary={quickDiff}
+                  problem={quickDiffProblem}
+                  error={gitBaseError}
+                  onOpen={openCurrentDiff}
+                  onRetry={() => void loadGitBase(doc.path, doc.root)}
+                />
+              ) : null}
               {stale && !dirty ? (
                 <button
                   type={'button'}
@@ -1674,6 +1770,15 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         <div className={'bslx-bar'}>
           <span className={'bslx-path'} title={doc?.path ?? ''}>{doc?.path ?? 'файл не открыт'}</span>
           {dirty ? <span className={'bslx-dirty'} title={'Несохранённые изменения'}>●</span> : null}
+          {doc !== null && (gitBase !== null || quickDiffProblem) ? (
+            <QuickDiffChip
+              summary={quickDiff}
+              problem={quickDiffProblem}
+              error={gitBaseError}
+              onOpen={openCurrentDiff}
+              onRetry={() => void loadGitBase(doc.path, doc.root)}
+            />
+          ) : null}
           {stale && !dirty ? (
             <button type={'button'} className={'bslx-btn bslx-btn-warn'} onClick={() => void refreshFile()}>
               Файл изменился — показать
