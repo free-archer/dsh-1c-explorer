@@ -299,6 +299,14 @@ test('git routes answer when the root is not a repository', async () => {
     // The path is still checked even though git cannot answer for this root.
     const escape = await fetch(`${base}/git/diff?path=${encodeURIComponent('../passwd')}`)
     assert.equal(escape.status, 400)
+
+    // A root the tab remembered but the host no longer allows: the answer names
+    // the current list, so the client can resync instead of keeping the error.
+    const stale = await fetch(`${base}/git/status?root=${encodeURIComponent('/home/someone/elsewhere')}`)
+    assert.equal(stale.status, 400)
+    const staleBody = await stale.json()
+    assert.equal(staleBody.code, 'ROOT_UNKNOWN')
+    assert.deepEqual(staleBody.roots, [root])
   } finally {
     server.close()
   }

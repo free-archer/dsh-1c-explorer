@@ -278,6 +278,14 @@ test('the method outline renders rows, badges and the hide button', renderOpts, 
   assert.match(empty, /Нет открытого модуля/)
 })
 
+test('a refused root is explained in words, not by the host code', renderOpts, () => {
+  // The stale-root case is repaired by the tab itself; if repair fails, the panel
+  // must say what to do instead of printing ROOT_UNKNOWN.
+  assert.match(tab.describeGitFailure({ code: 'ROOT_UNKNOWN' }), /Корень кодовой базы/)
+  assert.equal(tab.describeGitFailure(new Error('boom')), 'boom')
+  assert.equal(tab.describeGitFailure('plain'), 'plain')
+})
+
 test('the methods-column share stays inside its bounds', renderOpts, () => {
   // The divider of the narrow panel may not collapse either side: the code keeps
   // room to be read, the methods list keeps room for a name.

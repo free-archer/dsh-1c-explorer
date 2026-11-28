@@ -123,7 +123,7 @@ Windows: `powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -
 cd /home/archer/projects/dsh-1c-plugins/dsh-1c-explorer
 npm install                       # devDeps: esbuild + CodeMirror
 npm run build                     # → lib/client.js (window.__ModuleLoader__, ~720 КБ)
-npm test                          # 80 тестов (включая SSR-рендер обеих поверхностей, git и установку)
+npm test                          # 81 тест (включая SSR-рендер обеих поверхностей, git и установку)
 npm run smoke                     # 10 проверок на реальном корпусе src/ (правка — на копии)
 npm run verify                    # 14 проверок готовности к загрузке в DSH
 npm run install-plugin            # build + verify + dsh plugin --profile web add <этот каталог>

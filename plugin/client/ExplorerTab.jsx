@@ -51,6 +51,23 @@ const STALE_POLL_MS = 8000
 const MARKS_DEBOUNCE_MS = 320
 
 /**
+ * Turn a failed git request into a sentence for the panel.
+ *
+ * `ROOT_UNKNOWN` means the cached root is no longer one the host allows for this
+ * session — the tab is usually recovering from it already (see `withFreshRoot`),
+ * so the message names the fix instead of showing the raw host code.
+ * @param {unknown} cause - thrown host error.
+ * @returns {string} human-facing text.
+ */
+export function describeGitFailure(cause) {
+  const code = cause !== null && typeof cause === 'object' ? cause.code : null
+  if (code === 'ROOT_UNKNOWN') {
+    return 'Корень кодовой базы этой сессии изменился. Нажмите ⟳, чтобы перечитать список, или откройте модуль заново.'
+  }
+  return cause instanceof Error ? cause.message : String(cause)
+}
+
+/**
  * CodeMirror keeps the document with `\n` line endings; files may use CRLF. Every
  * comparison (dirty check, diff, save) goes through this form, so a CRLF module
  * is not reported as "every line changed" after a round trip.
@@ -430,7 +447,10 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   const savingRef = useRef(false)
   /** Monotonic tokens: a slow answer for a previous file must not win a race. */
   const gitBaseToken = useRef(0)
+  const gitToken = useRef(0)
   const diffToken = useRef(0)
+  /** Session whose document the tab is showing (a session switch clears it). */
+  const sessionRef = useRef(sessionId)
   /** Identity of this surface in `focusOwners`. */
   const focusOwner = useRef(null)
   focusOwner.current ??= Symbol('bslx-focus')
@@ -453,7 +473,10 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
    */
   const [outlineShare, setOutlineShare] = useState(OUTLINE_SHARE_DEFAULT)
 
-  /** Load the roots, the config and the top-level listing once per session. */
+  /**
+   * Load the roots, the config and the top-level listing once per session.
+   * @returns {Promise<Array<{ index: number, path: string, available: boolean }>>} the fresh roots (also when the caller wants to retry a request).
+   */
   const bootstrap = useCallback(async () => {
     setLoading(true)
     setError(null)
@@ -470,8 +493,10 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       const tree = await apiGet('/tree', { sessionId, root: available[0]?.path, path: '' })
       setListings(new Map([[treeKey(0, ''), tree.entries.slice(0, TREE_PAGE)]]))
       setExpanded(new Set())
+      return available
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
+      return []
     } finally {
       setLoading(false)
     }
@@ -480,6 +505,55 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   useEffect(() => {
     void bootstrap()
   }, [bootstrap])
+
+  /**
+   * If the tab is reused for another session, its buffer belongs to the old one:
+   * drop it instead of letting the next session inherit unsaved text.
+   */
+  useEffect(() => {
+    if (sessionRef.current === sessionId) return
+    sessionRef.current = sessionId
+    setDoc(null)
+    setBaseline(null)
+    setActivePath(null)
+    setDiff(null)
+    setDiffView(null)
+    setGitBase(null)
+    setGitState({ loading: false, error: null, data: null })
+    setDirty(false)
+    setSaveConflict(null)
+    setStale(false)
+  }, [sessionId])
+
+  /**
+   * Run one root-scoped request, healing a stale root once.
+   *
+   * The tab caches the root list from bootstrap, but the host resolves roots per
+   * request: a session workspace that became known later (or a session switch)
+   * changes the allowed list, and the cached root then answers `ROOT_UNKNOWN`.
+   * Instead of showing that as a failure, reload the list and retry on the fresh
+   * root of the same index.
+   *
+   * @param {(root: string) => Promise<any>} run - one request against a root path.
+   * @returns {Promise<any>} the host answer.
+   */
+  const withFreshRoot = useCallback(async (run) => {
+    const root = roots[activeRoot]?.path
+    if (root === undefined) {
+      throw Object.assign(new Error('корень кодовой базы не найден'), { code: 'ROOT_UNKNOWN' })
+    }
+    try {
+      return await run(root)
+    } catch (cause) {
+      if (cause === null || typeof cause !== 'object' || cause.code !== 'ROOT_UNKNOWN') throw cause
+      const fresh = await bootstrap()
+      const index = Math.min(activeRoot, fresh.length - 1)
+      const nextRoot = index >= 0 ? fresh[index]?.path : undefined
+      if (nextRoot === undefined || nextRoot === root) throw cause
+      if (index !== activeRoot) setActiveRoot(index)
+      return run(nextRoot)
+    }
+  }, [activeRoot, bootstrap, roots])
 
   /** Expand/collapse a directory, fetching its listing on first open. */
   const toggle = useCallback(
@@ -594,7 +668,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       setGitBase(null)
       if (path === null || root === undefined) return
       try {
-        const body = await apiGet('/git/diff', { sessionId, root, path })
+        const body = await withFreshRoot((scope) => apiGet('/git/diff', { sessionId, root: scope, path }))
         if (token !== gitBaseToken.current) return
         if (body.available !== true || body.base?.binary === true || body.base?.tooLarge === true) return
         const text = body.base?.exists === true && typeof body.base.text === 'string' ? body.base.text : ''
@@ -603,7 +677,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         if (token === gitBaseToken.current) setGitBase(null)
       }
     },
-    [sessionId],
+    [sessionId, withFreshRoot],
   )
 
   /** Open a module: read it, keep the outline the host parsed. */
@@ -633,37 +707,33 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   /** Re-read the changed-files list of the active root. */
   const refreshGit = useCallback(
     async ({ silent = false } = {}) => {
-      const root = roots[activeRoot]?.path
-      if (root === undefined) {
-        setGitState({ loading: false, error: null, data: { available: false, files: [], reason: 'корень кодовой базы не найден' } })
-        return
-      }
+      const token = (gitToken.current += 1)
       if (!silent) setGitState((current) => ({ ...current, loading: true, error: null }))
       try {
-        const data = await apiGet('/git/status', { sessionId, root })
+        const data = await withFreshRoot((root) => apiGet('/git/status', { sessionId, root }))
+        if (token !== gitToken.current) return
         setGitState({ loading: false, error: null, data })
       } catch (cause) {
-        setGitState({ loading: false, error: cause instanceof Error ? cause.message : String(cause), data: null })
+        if (token !== gitToken.current) return
+        setGitState({ loading: false, error: describeGitFailure(cause), data: null })
       }
     },
-    [activeRoot, roots, sessionId],
+    [sessionId, withFreshRoot],
   )
 
   /** Show one changed file as a comparison with `HEAD`. */
   const openDiff = useCallback(
     async (file) => {
-      const root = roots[activeRoot]?.path
-      if (root === undefined) return
       const token = (diffToken.current += 1)
       setDiffView({ path: file.path, basePath: file.origPath ?? null, loading: true, error: null, data: null })
       if (isSidebar) setPane('code')
       try {
-        const data = await apiGet('/git/diff', {
+        const data = await withFreshRoot((root) => apiGet('/git/diff', {
           sessionId,
           root,
           path: file.path,
           basePath: file.origPath ?? undefined,
-        })
+        }))
         if (token !== diffToken.current) return
         setDiffView({ path: file.path, basePath: file.origPath ?? null, loading: false, error: null, data })
       } catch (cause) {
@@ -672,12 +742,12 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
           path: file.path,
           basePath: file.origPath ?? null,
           loading: false,
-          error: cause instanceof Error ? cause.message : String(cause),
+          error: describeGitFailure(cause),
           data: null,
         })
       }
     },
-    [activeRoot, isSidebar, roots, sessionId],
+    [isSidebar, sessionId, withFreshRoot],
   )
 
   /** Re-read both sides of the comparison that is on screen. */

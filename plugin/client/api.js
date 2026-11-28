@@ -37,6 +37,8 @@ async function decode(response) {
     error.code = body.code ?? null
     error.status = response.status
     error.body = body
+    // A refused root carries the allowed list: the caller can resync and retry.
+    if (body.code === 'ROOT_UNKNOWN' && Array.isArray(body.roots)) error.roots = body.roots
     throw error
   }
   return body

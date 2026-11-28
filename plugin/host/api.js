@@ -414,7 +414,15 @@ export function createHandler(deps) {
       sendJson(res, 404, { ok: false, code: 'NOT_FOUND', route })
     } catch (error) {
       if (error instanceof PathPolicyError) {
-        sendJson(res, 400, { ok: false, code: error.code, error: error.message })
+        // A stale root is recoverable: hand the client the current list so it can
+        // resync instead of keeping an error on screen after renaming a root or
+        // switching to a session whose workspace became known later.
+        sendJson(res, 400, {
+          ok: false,
+          code: error.code,
+          error: error.message,
+          ...(error.code === 'ROOT_UNKNOWN' ? { roots: rootsOf(sessionId) } : {}),
+        })
         return
       }
       sendJson(res, 500, { ok: false, code: 'INTERNAL', error: error instanceof Error ? error.message : String(error) })
