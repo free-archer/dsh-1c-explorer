@@ -22,7 +22,7 @@ import { ENFORCEMENT, buildTarget, renderPromptMessage } from '../shared/bsl-con
 import { lineDiff } from '../shared/bsl-diff.js'
 import { apiDelete, apiGet, apiPost } from './api.js'
 import { createEditor, selectLines } from './editor.js'
-import { DiffPanel, SelectionActionButton, SelectionMenu, SettingsPane } from './panels.jsx'
+import { DiffPanel, OutlinePane, SelectionActionButton, SelectionMenu, SettingsPane } from './panels.jsx'
 
 /** Rows one directory listing returns; deeper clicks re-fetch. */
 const TREE_PAGE = 500
@@ -68,37 +68,6 @@ function TreeNode({ entry, depth, activePath, expanded, rootIndex = 0, onToggle,
       <span className={'bslx-caret'}>{isDir ? (isOpen ? '▾' : '▸') : ''}</span>
       <span className={'bslx-name'}>{entry.name}</span>
     </button>
-  )
-}
-
-/** Method/region outline of the open module. */
-function OutlinePane({ outline, activeMethod, onPick }) {
-  if (outline === null) return <div className={'bslx-hint'}>Нет открытого модуля</div>
-  const regions = new Map(outline.regions.map((region) => [region.name, region]))
-  return (
-    <div className={'bslx-outline'}>
-      <div className={'bslx-outline-head'}>Методы · {outline.methods.length}</div>
-      {outline.methods.map((method) => {
-        const region = method.region.length > 0 ? regions.get(method.region[method.region.length - 1]) : undefined
-        return (
-          <button
-            type={'button'}
-            key={`${method.name}-${method.startLine}`}
-            className={'bslx-method'}
-            data-active={activeMethod !== null && activeMethod.startLine === method.startLine ? 'true' : 'false'}
-            onClick={() => onPick(method)}
-            title={`${method.kind === 'function' ? 'Функция' : 'Процедура'} ${method.name}, строки ${method.startLine}–${method.endLine}`}
-          >
-            <span className={'bslx-method-kind'}>{method.kind === 'function' ? 'Ф' : 'П'}</span>
-            <span className={'bslx-method-name'}>{method.name}</span>
-            {method.exported ? <span className={'bslx-badge'}>Экспорт</span> : null}
-            <span className={'bslx-method-lines'}>{method.startLine}</span>
-            {region === undefined ? null : <span className={'bslx-region'}>{region.name}</span>}
-          </button>
-        )
-      })}
-      {outline.methods.length === 0 ? <div className={'bslx-hint'}>В модуле нет методов</div> : null}
-    </div>
   )
 }
 
@@ -398,8 +367,12 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   const [menu, setMenu] = useState(null)
   /** Sidebar layout only: which column is on screen. */
   const [pane, setPane] = useState('tree')
-  /** Sidebar layout only: whether the method outline drawer is open. */
-  const [outlineOpen, setOutlineOpen] = useState(false)
+  /**
+   * Whether the method outline is on screen. The tab shows it as a third column
+   * and starts with it open; the narrow right panel shows it as a full-height
+   * pane and starts with it closed, so opening a module lands on the code.
+   */
+  const [outlineOpen, setOutlineOpen] = useState(!isSidebar)
 
   /** Load the roots, the config and the top-level listing once per session. */
   const bootstrap = useCallback(async () => {
@@ -730,6 +703,29 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     [],
   )
 
+  /**
+   * Click on an outline row. In the right panel the outline replaces the code, so
+   * picking a method also brings the code back — otherwise the click would select
+   * a method the user cannot see. The code was hidden behind the methods pane while
+   * the selection was applied, so it is re-measured and revealed one frame later.
+   */
+  const pickFromOutline = useCallback(
+    (method) => {
+      pickMethod(method)
+      if (!isSidebar) return
+      setOutlineOpen(false)
+      const reveal = () => {
+        const view = editorView.current
+        if (view === null) return
+        view.requestMeasure()
+        selectLines(view, method.startLine, method.endLine)
+      }
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal)
+      else setTimeout(reveal, 0)
+    },
+    [isSidebar, pickMethod],
+  )
+
   /** Tab keyboard: Alt+↑/↓ walks methods, Escape closes the popovers. */
   useEffect(() => {
     const onKeyDown = (event) => {
@@ -949,12 +945,15 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   if (isSidebar) {
     const codePane = pane === 'code'
     const rootPath = roots[activeRoot]?.path ?? ''
+    /** The outline replaces the code pane here: the column is too narrow for two. */
+    const methodsPane = codePane && outlineOpen && doc !== null
     return (
       <div
         className={'bslx-root bslx-root-sb'}
         ref={rootRef}
         data-bslx-palette={palette}
         data-bslx-pane={codePane ? 'code' : 'tree'}
+        data-bslx-methods={methodsPane ? 'true' : 'false'}
       >
         <div className={'bslx-sb-bar'}>
           {codePane ? (
@@ -1006,16 +1005,6 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
               >
                 ⟳
               </button>
-              <button
-                type={'button'}
-                className={'bslx-icon'}
-                data-active={outlineOpen ? 'true' : 'false'}
-                title={'Оглавление методов'}
-                onClick={() => setOutlineOpen((open) => !open)}
-                disabled={doc === null}
-              >
-                ☰
-              </button>
               {target === null ? null : (
                 <button
                   type={'button'}
@@ -1032,6 +1021,23 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
               ⟳
             </button>
           )}
+          {/* Available from both panes: from the tree it brings the module's code
+              pane first, so the methods of the open module are always one click away. */}
+          <button
+            type={'button'}
+            className={'bslx-icon'}
+            data-active={methodsPane ? 'true' : 'false'}
+            title={methodsPane ? 'Скрыть панель методов' : 'Показать панель методов'}
+            aria-label={'Панель методов'}
+            onClick={() => {
+              const next = !methodsPane
+              if (next) setPane('code')
+              setOutlineOpen(next)
+            }}
+            disabled={doc === null}
+          >
+            ☰
+          </button>
           <button
             type={'button'}
             className={'bslx-icon'}
@@ -1042,15 +1048,20 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
           </button>
         </div>
         {statusLines}
-        {codePane && outlineOpen && doc !== null ? (
-          <div className={'bslx-sb-outline'}>
-            <OutlinePane outline={doc.outline ?? null} activeMethod={activeMethod} onPick={pickMethod} />
-          </div>
-        ) : null}
         <div className={'bslx-sb-body'}>
           <div className={'bslx-side bslx-sb-tree'}>{treeBody}</div>
           <div className={'bslx-main bslx-sb-code'}>{editorBody}</div>
         </div>
+        {methodsPane ? (
+          <div className={'bslx-sb-outline'}>
+            <OutlinePane
+              outline={doc.outline ?? null}
+              activeMethod={activeMethod}
+              onPick={pickFromOutline}
+              onClose={() => setOutlineOpen(false)}
+            />
+          </div>
+        ) : null}
         {dialog}
       </div>
     )
@@ -1116,6 +1127,17 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
           <button
             type={'button'}
             className={'bslx-icon'}
+            data-active={outlineOpen ? 'true' : 'false'}
+            title={outlineOpen ? 'Скрыть панель методов' : 'Показать панель методов'}
+            aria-label={'Панель методов'}
+            onClick={() => setOutlineOpen((open) => !open)}
+            disabled={doc === null}
+          >
+            ☰
+          </button>
+          <button
+            type={'button'}
+            className={'bslx-icon'}
             title={'Настройки плагина'}
             onClick={() => setSettings({ open: !settings.open, busy: false, error: null })}
           >
@@ -1126,9 +1148,16 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         {editorBody}
       </div>
 
-      <div className={'bslx-outline-pane'}>
-        <OutlinePane outline={doc?.outline ?? null} activeMethod={activeMethod} onPick={pickMethod} />
-      </div>
+      {outlineOpen && doc !== null ? (
+        <div className={'bslx-outline-pane'}>
+          <OutlinePane
+            outline={doc.outline ?? null}
+            activeMethod={activeMethod}
+            onPick={pickMethod}
+            onClose={() => setOutlineOpen(false)}
+          />
+        </div>
+      ) : null}
 
       {dialog}
     </div>

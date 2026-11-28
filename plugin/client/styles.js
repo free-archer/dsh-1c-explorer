@@ -145,8 +145,11 @@ export const CSS = `
 .bslx-outline-pane { width: 260px; flex: none; border-left: 1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-layer-1); overflow: auto; min-height: 0; }
 .bslx-outline { display: flex; flex-direction: column; padding: 4px 0 12px; }
-.bslx-outline-head { padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
+.bslx-outline-head { display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+  font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
   color: var(--dsw-alias-label-secondary); }
+.bslx-outline-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bslx-outline-head .bslx-icon { text-transform: none; letter-spacing: 0; }
 .bslx-method { appearance: none; border: none; background: transparent; color: inherit; font: inherit; font-size: 12px;
   display: flex; align-items: center; gap: 6px; padding: 3px 10px; cursor: pointer; text-align: left; width: 100%; }
 .bslx-method:hover { background: var(--dsw-alias-bg-layer-2); }
@@ -234,7 +237,10 @@ export const CSS = `
 .bslx-sb-code { flex: 1 1 auto; min-width: 0; }
 .bslx-root-sb[data-bslx-pane="tree"] .bslx-sb-code { display: none; }
 .bslx-root-sb[data-bslx-pane="code"] .bslx-sb-tree { display: none; }
-.bslx-sb-outline { flex: none; max-height: 34%; overflow: auto;
-  border-bottom: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); }
+/* The outline is a full-height pane that replaces the code: the narrow column has
+   no room for code + methods side by side. The code stays mounted behind it, so
+   CodeMirror keeps its view, scroll position and selection. */
+.bslx-sb-outline { flex: 1; min-height: 0; overflow: auto; background: var(--dsw-alias-bg-layer-1); }
+.bslx-root-sb[data-bslx-methods="true"] .bslx-sb-body { display: none; }
 .bslx-icon[data-active="true"] { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
 `

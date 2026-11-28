@@ -1,12 +1,72 @@
 /**
- * Small panels used by the explorer tab: the "what changed" diff and the
- * settings popover. Kept separate from `ExplorerTab` so the tab body stays about
- * the file flow.
+ * Small panels used by the explorer surfaces: the method outline, the "what
+ * changed" diff and the settings popover. Kept separate from `ExplorerTab` so the
+ * tab body stays about the file flow.
  *
  * @module dsh-1c-explorer/client/panels
  */
 
 import { useState } from 'react'
+
+/**
+ * Method/region outline of the open module.
+ *
+ * One component for both surfaces: the tab shows it as a right-hand column, the
+ * narrow right panel shows it full height (there is no room for a second column
+ * there). `onClose` renders the × in the header, so the panel is hidden by the
+ * same kind of control that opened it.
+ *
+ * @param {object} props - panel props.
+ * @param {{ methods: Array<object>, regions: Array<object> } | null} props.outline - parsed outline, or null when no module is open.
+ * @param {{ startLine: number } | null} props.activeMethod - method to mark as current.
+ * @param {(method: object) => void} props.onPick - click on a method row.
+ * @param {(() => void) | null} [props.onClose] - hide-the-panel action; no × when omitted.
+ */
+export function OutlinePane({ outline, activeMethod, onPick, onClose = null }) {
+  const methods = outline === null ? [] : outline.methods
+  const regions = new Map((outline === null ? [] : outline.regions).map((region) => [region.name, region]))
+  return (
+    <div className={'bslx-outline'}>
+      <div className={'bslx-outline-head'}>
+        <span className={'bslx-outline-title'}>
+          Методы{outline === null ? '' : ` · ${methods.length}`}
+        </span>
+        {onClose === null ? null : (
+          <button
+            type={'button'}
+            className={'bslx-icon'}
+            title={'Скрыть панель методов'}
+            aria-label={'Скрыть панель методов'}
+            onClick={onClose}
+          >
+            ×
+          </button>
+        )}
+      </div>
+      {outline === null ? <div className={'bslx-hint'}>Нет открытого модуля</div> : null}
+      {methods.map((method) => {
+        const region = method.region.length > 0 ? regions.get(method.region[method.region.length - 1]) : undefined
+        return (
+          <button
+            type={'button'}
+            key={`${method.name}-${method.startLine}`}
+            className={'bslx-method'}
+            data-active={activeMethod !== null && activeMethod.startLine === method.startLine ? 'true' : 'false'}
+            onClick={() => onPick(method)}
+            title={`${method.kind === 'function' ? 'Функция' : 'Процедура'} ${method.name}, строки ${method.startLine}–${method.endLine}`}
+          >
+            <span className={'bslx-method-kind'}>{method.kind === 'function' ? 'Ф' : 'П'}</span>
+            <span className={'bslx-method-name'}>{method.name}</span>
+            {method.exported ? <span className={'bslx-badge'}>Экспорт</span> : null}
+            <span className={'bslx-method-lines'}>{method.startLine}</span>
+            {region === undefined ? null : <span className={'bslx-region'}>{region.name}</span>}
+          </button>
+        )
+      })}
+      {outline !== null && methods.length === 0 ? <div className={'bslx-hint'}>В модуле нет методов</div> : null}
+    </div>
+  )
+}
 
 /** Line-level diff of the last refresh, collapsed by default. */
 export function DiffPanel({ diff, onClose }) {

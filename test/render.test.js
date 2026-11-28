@@ -78,6 +78,9 @@ test('the tab renders its empty state without a session', renderOpts, () => {
   assert.match(html, /файл не открыт/)
   assert.match(html, /Выбери модуль в дереве слева/)
   assert.match(html, /Загрузка/)
+  // The outline toggle lives in the toolbar even when there is no module yet.
+  assert.match(html, /Панель методов/)
+  assert.doesNotMatch(html, /class="bslx-outline-pane"/, 'без модуля пустая колонка методов не нужна')
 })
 
 test('the tab renders with a session and no composer actions', renderOpts, () => {
@@ -104,6 +107,10 @@ test('the sidebar layout renders the compact tree pane', renderOpts, () => {
   // The three-column tab chrome stays out of the sidebar layout.
   assert.doesNotMatch(html, /bslx-outline-pane/)
   assert.doesNotMatch(html, /Выбери модуль в дереве слева/)
+  // The narrow panel keeps the methods toggle, and the methods pane starts closed.
+  assert.match(html, /aria-label="Панель методов"/)
+  assert.match(html, /data-bslx-methods="false"/)
+  assert.doesNotMatch(html, /class="bslx-sb-outline"/)
 })
 
 test('the right-panel body renders the explorer in its sidebar layout', renderOpts, async () => {
@@ -153,6 +160,42 @@ test('the diff and settings panels render their content', renderOpts, async () =
   assert.match(settingsHtml, /<option value="contrast">/)
   assert.match(settingsHtml, /<option value="light">/)
   assert.match(settingsHtml, /<option value="vscode-dark" selected="">/)
+})
+
+test('the method outline renders rows, badges and the hide button', renderOpts, async () => {
+  const panels = await compilePanels()
+  const outline = {
+    methods: [
+      { name: 'Первая', kind: 'procedure', startLine: 6, endLine: 10, exported: false, region: ['ПрограммныйИнтерфейс'] },
+      { name: 'Вторая', kind: 'function', startLine: 20, endLine: 30, exported: true, region: [] },
+    ],
+    regions: [{ name: 'ПрограммныйИнтерфейс', startLine: 1, endLine: 15 }],
+  }
+
+  const html = renderToStaticMarkup(
+    createElement(panels.OutlinePane, { outline, activeMethod: outline.methods[1], onPick: () => {}, onClose: () => {} }),
+  )
+  // Header keeps the method count, rows keep kind letter, name, export badge, line, region.
+  assert.match(html, /Методы · 2/)
+  assert.match(html, /Первая/)
+  assert.match(html, /Вторая/)
+  assert.match(html, /Экспорт/)
+  assert.match(html, /ПрограммныйИнтерфейс/)
+  assert.match(html, /Функция Вторая, строки 20–30/)
+  assert.equal(html.split('data-active="true"').length - 1, 1, 'подсвечен ровно один — активный метод')
+  // The same × hides the panel from its header.
+  assert.match(html, /Скрыть панель методов/)
+
+  // Without onClose the header has no × (the panel is not hideable from inside).
+  const plain = renderToStaticMarkup(createElement(panels.OutlinePane, { outline, activeMethod: null, onPick: () => {} }))
+  assert.doesNotMatch(plain, /Скрыть панель методов/)
+
+  // No module open: the header stays, the body explains the empty state.
+  const empty = renderToStaticMarkup(
+    createElement(panels.OutlinePane, { outline: null, activeMethod: null, onPick: () => {}, onClose: () => {} }),
+  )
+  assert.match(empty, /Методы/)
+  assert.match(empty, /Нет открытого модуля/)
 })
 
 /** Compile the right-panel tab type (it renders the same explorer) the same way. */
