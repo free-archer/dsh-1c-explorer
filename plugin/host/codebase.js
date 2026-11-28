@@ -292,3 +292,224 @@ export function searchCodebase(roots, { query, regexp = false, limit = 100, maxF
   for (const root of roots) walk(root, '')
   return { hits, truncated, files }
 }
+
+/**
+ * 1C configuration collections the object search understands, mapped to the
+ * Russian type label a user expects to see. Both the EDT layout (`<Collection>/
+ * <Name>/<Name>.mdo`) and the Designer XML dump (`<Collection>/<Name>.xml`) use
+ * the English collection directory names.
+ */
+export const OBJECT_COLLECTIONS = {
+  Catalogs: 'Справочник',
+  Documents: 'Документ',
+  DocumentJournals: 'Журнал документов',
+  DataProcessors: 'Обработка',
+  Reports: 'Отчёт',
+  CommonModules: 'Общий модуль',
+  CommonForms: 'Общая форма',
+  CommonCommands: 'Общая команда',
+  CommonTemplates: 'Общий макет',
+  CommonPictures: 'Общая картинка',
+  CommonAttributes: 'Общий реквизит',
+  Enums: 'Перечисление',
+  Constants: 'Константа',
+  InformationRegisters: 'Регистр сведений',
+  AccumulationRegisters: 'Регистр накопления',
+  AccountingRegisters: 'Регистр бухгалтерии',
+  CalculationRegisters: 'Регистр расчёта',
+  ExchangePlans: 'План обмена',
+  ChartsOfAccounts: 'План счетов',
+  ChartsOfCharacteristicTypes: 'План видов характеристик',
+  ChartsOfCalculationTypes: 'План видов расчёта',
+  Subsystems: 'Подсистема',
+  Roles: 'Роль',
+  SessionParameters: 'Параметр сеанса',
+  Styles: 'Стиль',
+  StyleItems: 'Элемент стиля',
+  FunctionalOptions: 'Функциональная опция',
+  ScheduledJobs: 'Регламентное задание',
+  EventSubscriptions: 'Подписка на событие',
+  Tasks: 'Задача',
+  BusinessProcesses: 'Бизнес-процесс',
+  WebServices: 'Web-сервис',
+  HTTPServices: 'HTTP-сервис',
+  Sequences: 'Последовательность',
+  FilterCriteria: 'Критерий отбора',
+  SettingsStorages: 'Хранилище настроек',
+}
+
+/** Metadata files are tiny; anything larger is not a 1C object descriptor. */
+const OBJECT_META_MAX_BYTES = 512 * 1024
+/** Module files returned per object (the editor opens one of them). */
+const OBJECT_MODULES_MAX = 12
+/** Files walked below one object directory looking for modules. */
+const OBJECT_WALK_MAX = 400
+
+/**
+ * Read the internal name and the Russian synonym out of one `.mdo`/`.xml`
+ * object descriptor. Both the EDT (`<name>`, `<synonym><key>ru</key><value>…`)
+ * and the Designer (`<Name>`, `<Synonym><v8:content>…`) spellings are accepted.
+ * @param {string} file - absolute descriptor path.
+ * @returns {{ name: string | null, synonym: string | null }} what the file says.
+ */
+function objectMetadata(file) {
+  let text
+  try {
+    if (statSync(file).size > OBJECT_META_MAX_BYTES) return { name: null, synonym: null }
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return { name: null, synonym: null }
+  }
+  const name = /<name>([^<]{1,200})<\/name>/i.exec(text)?.[1]?.trim() ?? null
+  const block = /<synonym>([\s\S]{0,400}?)<\/synonym>/i.exec(text)?.[1] ?? ''
+  const synonym = block === ''
+    ? null
+    : /<(?:value|v8:content)>([^<]{1,200})<\/(?:value|v8:content)>/i.exec(block)?.[1]?.trim() ?? null
+  return { name, synonym }
+}
+
+/**
+ * Module files below one object directory, ordered by how likely the user wants
+ * them: the object module first, then the manager module, then everything else.
+ * @param {string} root - codebase root the paths are relative to.
+ * @param {string} relative - object directory relative to the root.
+ * @returns {string[]} relative module paths.
+ */
+function objectModules(root, relative) {
+  const found = []
+  let budget = OBJECT_WALK_MAX
+  const walk = (dirRelative) => {
+    if (found.length >= OBJECT_MODULES_MAX || budget <= 0) return
+    budget -= 1
+    let entries
+    try {
+      entries = readdirSync(join(root, dirRelative), { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (found.length >= OBJECT_MODULES_MAX) return
+      if (entry.name.startsWith('.')) continue
+      const childRelative = `${dirRelative}/${entry.name}`
+      if (entry.isDirectory()) {
+        walk(childRelative)
+        continue
+      }
+      if (entry.isFile() && /\.(bsl|os)$/i.test(entry.name)) found.push(childRelative)
+    }
+  }
+  walk(relative)
+  const rank = (path) => {
+    const base = path.slice(path.lastIndexOf('/') + 1).toLowerCase()
+    if (base === 'objectmodule.bsl') return 0
+    if (base === 'managermodule.bsl') return 1
+    if (base === 'module.bsl') return 2
+    return 3
+  }
+  return found.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, 'ru'))
+}
+
+/**
+ * Search 1C configuration objects by their names — internal (`<Collection>/<Name>`)
+ * and the Russian synonym from the descriptor, so a user can type either
+ * `Номенклатура` or `Справочник.Номенклатура` and get the object, not a line hit.
+ *
+ * The corpus walk is bounded twice: `maxObjects` descriptors inspected and
+ * `limit` matches returned. Directories are enumerated in collection order, so
+ * the same query always produces the same list.
+ *
+ * @param {readonly string[]} roots - allowed roots.
+ * @param {object} request - search request.
+ * @param {string} request.query - needle, matched against names, synonyms and `Тип.Имя`.
+ * @param {number} [request.limit] - maximum objects returned (default 100).
+ * @param {number} [request.maxObjects] - maximum descriptors inspected (default 4000).
+ * @returns {{
+ *   objects: Array<{ root: string, collection: string, type: string, name: string, synonym: string | null, path: string, kind: string, modules: string[] }>,
+ *   truncated: boolean,
+ *   scanned: number,
+ * }} results.
+ */
+export function searchObjects(roots, { query, limit = 100, maxObjects = 4000 } = {}) {
+  const needle = typeof query === 'string' ? query.trim().toLowerCase() : ''
+  if (needle === '') return { objects: [], truncated: false, scanned: 0 }
+  const objects = []
+  const seen = new Set()
+  let scanned = 0
+  let truncated = false
+
+  /** One collection directory of one root. */
+  const visitCollection = (root, collection) => {
+    let entries
+    try {
+      entries = readdirSync(join(root, collection), { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (truncated) return
+      if (entry.name.startsWith('.') || entry.name === 'Ext') continue
+      let name = entry.name
+      let metaFile = null
+      let objectDir = null
+      if (entry.isDirectory()) {
+        objectDir = `${collection}/${entry.name}`
+        let inner = []
+        try {
+          inner = readdirSync(join(root, objectDir))
+        } catch {
+          inner = []
+        }
+        const descriptor = inner.find((file) => file.toLowerCase() === `${entry.name.toLowerCase()}.mdo`)
+          ?? inner.find((file) => /\.mdo$/i.test(file))
+        if (descriptor !== undefined) metaFile = `${objectDir}/${descriptor}`
+      } else if (entry.isFile() && /\.(mdo|xml)$/i.test(entry.name)) {
+        name = entry.name.replace(/\.(mdo|xml)$/i, '')
+        metaFile = `${collection}/${entry.name}`
+        try {
+          if (statSync(join(root, collection, name)).isDirectory()) objectDir = `${collection}/${name}`
+        } catch {
+          objectDir = null
+        }
+      } else {
+        continue
+      }
+      scanned += 1
+      if (scanned > maxObjects) {
+        truncated = true
+        return
+      }
+      const meta = metaFile === null ? { name: null, synonym: null } : objectMetadata(join(root, metaFile))
+      const shownName = meta.name ?? name
+      const synonym = meta.synonym
+      const type = OBJECT_COLLECTIONS[collection]
+      const keys = [name, shownName, synonym ?? '', type].map((value) => value.toLowerCase())
+      const qualified = `${type}.${shownName}`.toLowerCase()
+      if (!keys.some((value) => value.includes(needle)) && !qualified.includes(needle)) continue
+      const key = `${root}::${collection}::${name}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      objects.push({
+        root,
+        collection,
+        type,
+        name: shownName,
+        synonym,
+        path: objectDir ?? `${collection}/${name}`,
+        kind: entry.isDirectory() ? 'dir' : 'file',
+        modules: objectDir === null ? [] : objectModules(root, objectDir),
+      })
+      if (objects.length >= limit) {
+        truncated = true
+        return
+      }
+    }
+  }
+
+  for (const root of roots) {
+    for (const collection of Object.keys(OBJECT_COLLECTIONS)) {
+      if (truncated) break
+      visitCollection(root, collection)
+    }
+  }
+  return { objects, truncated, scanned }
+}

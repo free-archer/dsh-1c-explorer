@@ -14,6 +14,7 @@
  *   GET    /stat                size + mtime, for cheap change polling
  *   GET    /outline             methods and regions of one module
  *   GET    /search              codebase-wide literal/regexp search
+ *   GET    /objects             codebase-wide 1C object search by name/synonym
  *   GET    /config              plugin configuration
  *   POST   /config              patch plugin configuration
  *   POST   /focus               remember the editor target for a session
@@ -33,6 +34,7 @@ import {
   resolveFile,
   rootsFor,
   searchCodebase,
+  searchObjects,
 } from './codebase.js'
 import { PathPolicyError, resolveUnderRoot, selectRoot } from './paths.js'
 import { fingerprint } from '../shared/bsl-context.js'
@@ -277,6 +279,13 @@ export function createHandler(deps) {
         const regexp = url.searchParams.get('regexp') === '1'
         const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit') ?? 100)))
         const result = searchCodebase(rootsOf(sessionId), { query, regexp, limit })
+        sendJson(res, 200, { ok: true, ...result })
+        return
+      }
+      if (req.method === 'GET' && route === '/objects') {
+        const query = url.searchParams.get('q') ?? ''
+        const limit = Math.min(300, Math.max(1, Number(url.searchParams.get('limit') ?? 100)))
+        const result = searchObjects(rootsOf(sessionId), { query, limit })
         sendJson(res, 200, { ok: true, ...result })
         return
       }

@@ -18,6 +18,11 @@ function fixture() {
     'utf8',
   )
   writeFileSync(join(root, 'Catalogs', 'Товары', 'ManagerModule.bsl'), '// менеджер\r\n', 'utf8')
+  writeFileSync(
+    join(root, 'Catalogs', 'Товары', 'Товары.mdo'),
+    '<Catalog><name>Товары</name><synonym><key>ru</key><value>Товары</value></synonym></Catalog>',
+    'utf8',
+  )
   writeFileSync(join(root, 'readme.txt'), 'не код\r\n', 'utf8')
   return root
 }
@@ -201,5 +206,21 @@ test('a root parameter pins file lookups to one of several roots', async () => {
     assert.ok(stat.mtime > 0)
   } finally {
     server.close()
+  }
+})
+
+test('objects route answers with 1C objects and their modules', async () => {
+  const { base, close } = await serve([fixture()])
+  try {
+    const response = await fetch(`${base}/objects?q=${encodeURIComponent('товары')}`)
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.ok, true)
+    assert.equal(body.objects.length, 1)
+    assert.equal(body.objects[0].type, 'Справочник')
+    assert.equal(body.objects[0].name, 'Товары')
+    assert.deepEqual(body.objects[0].modules, ['Catalogs/Товары/ManagerModule.bsl'])
+  } finally {
+    close()
   }
 })

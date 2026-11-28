@@ -150,7 +150,19 @@ function AskDialog({ target, enforcement, onClose, onDraft, onSend, busy }) {
   )
 }
 
-/** Search across the codebase. */
+/**
+ * Module file label for one object row: `ObjectModule` for a module, and
+ * `Форма.Модуль` for a form module (the parent directory disambiguates).
+ */
+function moduleLabel(path) {
+  const base = path.slice(path.lastIndexOf('/') + 1).replace(/\.(bsl|os)$/i, '')
+  if (base !== 'Module') return base
+  // Форменный модуль лежит в `<Объект>/Forms/<Форма>/Module.bsl` — имя формы и есть подпись.
+  const parts = path.split('/')
+  return parts.length > 1 ? parts[parts.length - 2] : base
+}
+
+/** Search across the codebase text (function names included). */
 function SearchPane({ sessionId, onOpen }) {
   const [query, setQuery] = useState('')
   const [result, setResult] = useState(null)
@@ -172,7 +184,8 @@ function SearchPane({ sessionId, onOpen }) {
   }
 
   return (
-    <div className={'bslx-search'}>
+    <div className={'bslx-search'} data-bslx-search={'code'}>
+      <div className={'bslx-search-head'}>Код</div>
       <div className={'bslx-search-row'}>
         <input
           className={'bslx-input'}
@@ -213,6 +226,107 @@ function SearchPane({ sessionId, onOpen }) {
 }
 
 /**
+ * Controlled object filter. Typing filters the codebase tree by 1C object
+ * names — internal names and Russian synonyms; the tree below shows the
+ * matches, so the pane itself has no results list.
+ */
+export function ObjectSearchField({ value, busy, error, onChange, onClear }) {
+  return (
+    <div className={'bslx-search'} data-bslx-search={'objects'}>
+      <div className={'bslx-search-head'}>Объекты 1С</div>
+      <div className={'bslx-search-row'}>
+        <input
+          className={'bslx-input'}
+          placeholder={'Фильтр дерева: Справочник, документ, модуль…'}
+          title={'Фильтр по именам объектов: Справочник.Номенклатура, Документ.Заявка, Справочник…'}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') onClear()
+          }}
+        />
+        <button type={'button'} className={'bslx-btn'} onClick={onClear} disabled={value === ''}>
+          {busy && value !== '' ? '…' : 'Сбросить'}
+        </button>
+      </div>
+      {error === null ? null : <div className={'bslx-error'}>{error}</div>}
+    </div>
+  )
+}
+
+/**
+ * The codebase tree filtered by an object query: one group per object type
+ * (`Справочник`, `Документ`…), the matched objects (Russian synonym plus the
+ * internal name when they differ) and, on a click, the object's modules —
+ * object, manager, form — each opening in the editor.
+ */
+export function ObjectTree({ result, busy, error, query, openKeys, onToggle, onOpen }) {
+  if (error !== null) return <div className={'bslx-error'}>{error}</div>
+  if (result === null) return <div className={'bslx-hint'}>{busy ? 'Поиск объектов…' : 'Поиск объектов…'}</div>
+  if (result.objects.length === 0) {
+    return <div className={'bslx-hint'}>{`Ничего не найдено по «${query}»`}</div>
+  }
+  const groups = new Map()
+  for (const object of result.objects) {
+    const bucket = groups.get(object.type) ?? []
+    bucket.push(object)
+    groups.set(object.type, bucket)
+  }
+  return (
+    <div className={'bslx-objects'}>
+      <div className={'bslx-hint'}>
+        {result.objects.length} объектов{result.truncated ? ' (обрезано)' : ''}
+      </div>
+      {[...groups.entries()].map(([type, objects]) => (
+        <div key={type} className={'bslx-obj-group'}>
+          <div className={'bslx-obj-group-head'}>
+            <span className={'bslx-obj-group-type'}>{type}</span>
+            <span className={'bslx-obj-group-count'}>{objects.length}</span>
+          </div>
+          {objects.map((object) => {
+            const key = `${object.root}:${object.path}`
+            const isOpen = openKeys.has(key)
+            return (
+              <div key={key}>
+                <button
+                  type={'button'}
+                  className={'bslx-node bslx-obj-row'}
+                  data-kind={object.modules.length === 0 ? 'quiet' : 'dir'}
+                  title={`${type}.${object.name}`}
+                  style={{ paddingLeft: '20px' }}
+                  onClick={() => onToggle(key)}
+                >
+                  <span className={'bslx-caret'}>{object.modules.length === 0 ? '' : (isOpen ? '▾' : '▸')}</span>
+                  <span className={'bslx-name'}>{object.synonym ?? object.name}</span>
+                  {object.synonym !== null && object.synonym !== object.name
+                    ? <span className={'bslx-obj-tech'}>{object.name}</span>
+                    : null}
+                </button>
+                {isOpen
+                  ? object.modules.map((modulePath) => (
+                    <button
+                      type={'button'}
+                      key={modulePath}
+                      className={'bslx-node bslx-obj-mod-row'}
+                      style={{ paddingLeft: '46px' }}
+                      title={modulePath}
+                      onClick={() => onOpen(modulePath, 1)}
+                    >
+                      <span className={'bslx-caret'} />
+                      <span className={'bslx-name'}>{moduleLabel(modulePath)}</span>
+                    </button>
+                  ))
+                  : null}
+              </div>
+            )
+          })}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/**
  * The tab body.
  * @param {object} props - slot props.
  * @param {string} props.sessionId - current session.
@@ -238,6 +352,11 @@ export function ExplorerTab({ sessionId, inputActions }) {
   const [loading, setLoading] = useState(true)
   const [enforcement, setEnforcement] = useState(ENFORCEMENT.strict)
   const [palette, setPalette] = useState('dsh')
+  const [objQuery, setObjQuery] = useState('')
+  const [objResult, setObjResult] = useState(null)
+  const [objBusy, setObjBusy] = useState(false)
+  const [objError, setObjError] = useState(null)
+  const [objOpen, setObjOpen] = useState(() => new Set())
   const rootRef = useRef(null)
   const wrapRef = useRef(null)
   const menuRef = useRef(null)
@@ -297,6 +416,53 @@ export function ExplorerTab({ sessionId, inputActions }) {
     },
     [activeRoot, listings, roots, sessionId],
   )
+
+  /**
+   * Object filter: typing filters the tree by 1C object names. The host search
+   * is debounced, and every new query collapses the previous module list.
+   */
+  useEffect(() => {
+    const query = objQuery.trim()
+    if (query === '') {
+      setObjResult(null)
+      setObjBusy(false)
+      setObjError(null)
+      return
+    }
+    setObjBusy(true)
+    setObjError(null)
+    let cancelled = false
+    const timer = setTimeout(() => {
+      apiGet('/objects', { sessionId, q: query, limit: 200 })
+        .then((body) => {
+          if (cancelled) return
+          setObjResult(body)
+          setObjOpen(new Set())
+        })
+        .catch((cause) => {
+          if (cancelled) return
+          setObjResult(null)
+          setObjError(cause instanceof Error ? cause.message : String(cause))
+        })
+        .finally(() => {
+          if (!cancelled) setObjBusy(false)
+        })
+    }, 250)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [objQuery, sessionId])
+
+  /** Expand/collapse one object's module list inside the filtered tree. */
+  const toggleObject = useCallback((key) => {
+    setObjOpen((current) => {
+      const next = new Set(current)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }, [])
 
   /** Switch the active codebase root (published roots can be several). */
   const switchRoot = useCallback(
@@ -612,32 +778,53 @@ export function ExplorerTab({ sessionId, inputActions }) {
           <button type={'button'} className={'bslx-icon'} title={'Обновить'} onClick={() => void bootstrap()}>⟳</button>
         </div>
         <SearchPane sessionId={sessionId} onOpen={(path, line) => void openFile(path, line)} />
+        <ObjectSearchField
+          value={objQuery}
+          busy={objBusy}
+          error={objError}
+          onChange={setObjQuery}
+          onClear={() => setObjQuery('')}
+        />
         <div className={'bslx-tree'}>
-          {error !== null && doc === null ? <div className={'bslx-error'}>{error}</div> : null}
-          {loading ? <div className={'bslx-hint'}>Загрузка…</div> : null}
-          {(() => {
-            const renderLevel = (parentPath, depth) => {
-              const listing = listings.get(treeKey(activeRoot, parentPath))
-              if (listing === undefined) return null
-              return listing.map((entry) => (
-                <div key={entry.path}>
-                  <TreeNode
-                    entry={entry}
-                    depth={depth}
-                    activePath={activePath}
-                    expanded={expanded}
-                    rootIndex={activeRoot}
-                    onToggle={toggle}
-                    onOpen={(path) => void openFile(path)}
-                  />
-                  {entry.kind === 'dir' && expanded.has(treeKey(activeRoot, entry.path))
-                    ? renderLevel(entry.path, depth + 1)
-                    : null}
-                </div>
-              ))
-            }
-            return renderLevel('', 0)
-          })()}
+          {objQuery.trim() !== '' ? (
+            <ObjectTree
+              result={objResult}
+              busy={objBusy}
+              error={objError}
+              query={objQuery.trim()}
+              openKeys={objOpen}
+              onToggle={toggleObject}
+              onOpen={(path, line) => void openFile(path, line)}
+            />
+          ) : (
+            <>
+              {error !== null && doc === null ? <div className={'bslx-error'}>{error}</div> : null}
+              {loading ? <div className={'bslx-hint'}>Загрузка…</div> : null}
+              {(() => {
+                const renderLevel = (parentPath, depth) => {
+                  const listing = listings.get(treeKey(activeRoot, parentPath))
+                  if (listing === undefined) return null
+                  return listing.map((entry) => (
+                    <div key={entry.path}>
+                      <TreeNode
+                        entry={entry}
+                        depth={depth}
+                        activePath={activePath}
+                        expanded={expanded}
+                        rootIndex={activeRoot}
+                        onToggle={toggle}
+                        onOpen={(path) => void openFile(path)}
+                      />
+                      {entry.kind === 'dir' && expanded.has(treeKey(activeRoot, entry.path))
+                        ? renderLevel(entry.path, depth + 1)
+                        : null}
+                    </div>
+                  ))
+                }
+                return renderLevel('', 0)
+              })()}
+            </>
+          )}
         </div>
       </div>
 
