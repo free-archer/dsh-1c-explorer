@@ -120,28 +120,30 @@ DSH_APP_DIR="$HOME/dsh/resources/app" DSH_DESKTOP_BINARY="$HOME/dsh/deepseek-har
 
 ### 4.0 Установка напрямую из GitHub (без копирования каталога)
 
-Если репозиторий опубликован, каталог копировать не нужно — DSH умеет ставить плагин
-из git-спеки. Собранный `lib/client.js` лежит в репозитории, поэтому на машине коллеги
-**ни сборка, ни `npm install` не нужны**.
+Репозиторий: **https://github.com/free-archer/dsh-1c-explorer** (public).
+
+Каталог копировать не нужно — DSH умеет ставить плагин прямо из git-спеки. Собранный
+`lib/client.js` лежит в репозитории, поэтому на машине коллеги **ни сборка, ни `npm install`
+не нужны**.
 
 ```bash
 # из любого каталога: ставим пакет прямо из GitHub в профиль web
 ELECTRON_RUN_AS_NODE=1 "/opt/DeepSeek Harness/deepseek-harness" \
   "/opt/DeepSeek Harness/resources/app/node_modules/@deepseek-ai/dsh/lib/bin.js" \
-  plugin --profile web add github:<owner>/dsh-1c-explorer
+  plugin --profile web add github:free-archer/dsh-1c-explorer
 ```
 
 Либо тем же установщиком, если каталог плагина уже есть (он сам найдёт приложение):
 
 ```bash
-node scripts/install.mjs --target github:<owner>/dsh-1c-explorer
-node scripts/install.mjs --target github:<owner>/dsh-1c-explorer --dry-run   # только показать команду
+node scripts/install.mjs --target github:free-archer/dsh-1c-explorer
+node scripts/install.mjs --target github:free-archer/dsh-1c-explorer --dry-run   # только показать команду
 ```
 
 На Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Target github:<owner>/dsh-1c-explorer
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Target github:free-archer/dsh-1c-explorer
 ```
 
 Особенности git-установки, о которых стоит знать:
@@ -343,7 +345,7 @@ git push -u origin main
 `.tmp-render/` — см. `.gitignore`.
 
 После публикации впишите реальный адрес в `package.json` → `repository` и упомяните
-`github:<owner>/dsh-1c-explorer` в этом файле, чтобы коллегам было что копировать.
+`github:free-archer/dsh-1c-explorer` в этом файле, чтобы коллегам было что копировать.
 
 ---
 

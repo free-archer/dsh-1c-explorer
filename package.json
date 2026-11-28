@@ -3,6 +3,14 @@
   "version": "0.3.0",
   "private": true,
   "description": "DSH plugin: 1C (BSL) code explorer — syntax highlighting, method outline, codebase search and guarded agent edits bound to a selection",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/free-archer/dsh-1c-explorer.git"
+  },
+  "homepage": "https://github.com/free-archer/dsh-1c-explorer#readme",
+  "bugs": {
+    "url": "https://github.com/free-archer/dsh-1c-explorer/issues"
+  },
   "type": "module",
   "main": "./plugin/host/index.js",
   "exports": {
