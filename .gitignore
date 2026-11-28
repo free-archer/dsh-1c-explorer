@@ -1,0 +1,10 @@
+node_modules/
+.tmp-render/
+dist/
+
+# тестовый корпус 1С — у каждого свой, в репозиторий не попадает
+src/
+
+*.log
+.DS_Store
+Thumbs.db

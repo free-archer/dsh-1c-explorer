@@ -1,0 +1,9 @@
+# Репозиторий кросс-платформенный: текст нормализуется в LF, кроме Windows-скриптов.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.gz binary
+
+# Собранный бандл и карта — сгенерированные файлы, в диффах бесполезны.
+lib/client.js linguist-generated=true -diff
+lib/client.js.map linguist-generated=true -diff

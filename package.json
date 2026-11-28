@@ -1,0 +1,58 @@
+{
+  "name": "dsh-1c-explorer",
+  "version": "0.3.0",
+  "private": true,
+  "description": "DSH plugin: 1C (BSL) code explorer — syntax highlighting, method outline, codebase search and guarded agent edits bound to a selection",
+  "type": "module",
+  "main": "./plugin/host/index.js",
+  "exports": {
+    ".": "./plugin/host/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "plugin",
+    "lib",
+    "scripts",
+    "cordis.patch.yml",
+    "SPEC.md",
+    "README.md",
+    "HANDOVER.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "watch": "node scripts/build.mjs --watch",
+    "test": "node --test test/*.test.js",
+    "smoke": "node scripts/smoke.mjs",
+    "verify": "node scripts/verify-load.mjs",
+    "install-plugin": "node scripts/install.mjs",
+    "install-plugin:dry": "node scripts/install.mjs --dry-run",
+    "uninstall-plugin": "node scripts/install.mjs --uninstall"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ]
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "devDependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
+    "@lezer/highlight": "^1.2.5",
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

@@ -1,0 +1,9 @@
+# dsh-1c-explorer bundle patch: inserts the host row into the profile's plugin
+# roster. The browser half rides the package's `dsh.client` manifest (the client
+# registry serves lib/client.js); this row materializes the host plugin on boot.
+# Install with `dsh plugin --profile web add <path-or-link>`; the bundle patch is
+# applied automatically, so do NOT insert this row again in the profile patch
+# (duplicate ids crash the loader).
+- insert:
+    - id: dsh-1c-explorer
+      name: 'dsh-1c-explorer'

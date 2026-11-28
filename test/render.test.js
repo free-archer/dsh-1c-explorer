@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import test from 'node:test'
+
+/**
+ * These assertions need devDependencies (esbuild + react + react-dom). A fresh
+ * checkout of the handover archive has no `node_modules`, so a missing dependency
+ * SKIPS the suite with a reason instead of failing it — `npm test` must stay green
+ * for someone who only wants to install the prebuilt bundle.
+ */
+let build
+let createElement
+let renderToStaticMarkup
+let skipReason = null
+try {
+  ;({ build } = await import('esbuild'))
+  ;({ createElement } = await import('react'))
+  ;({ renderToStaticMarkup } = await import('react-dom/server'))
+} catch (error) {
+  skipReason = `нужны devDependencies (npm install): ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`
+}
+/** Options fragment that either runs the test or reports it as skipped. */
+const renderOpts = skipReason === null ? {} : { skip: skipReason }
+
+/**
+ * Render-level smoke test for the tab body.
+ *
+ * The client bundle is only ever executed in a browser, so this test compiles the
+ * same JSX with esbuild for Node and renders it to a static string. It catches the
+ * failures a build cannot: a hook order mistake, a missing prop path, a component
+ * that throws on its first render (when every fetch is still pending).
+ */
+const ROOT = new URL('..', import.meta.url).pathname
+/**
+ * Compiled artefacts land INSIDE the project on purpose: React stays external, so
+ * the temp module must resolve the same `node_modules` copy the test renders with
+ * (two React instances would break hooks).
+ */
+const OUT_DIR = join(ROOT, '.tmp-render')
+/** Created on demand: a fresh archive has no build artefacts directory. */
+function prepareOutDir() {
+  mkdirSync(OUT_DIR, { recursive: true })
+}
+/** Modules Node resolves at runtime instead of inlining (single React instance). */
+const EXTERNAL = ['react', 'react-dom', 'react-dom/server', 'react/jsx-runtime']
+
+/** Compile the tab (and everything it imports) to a temporary ESM module. */
+async function compileTab() {
+  prepareOutDir()
+  const outfile = join(mkdtempSync(join(OUT_DIR, 'tab-')), 'tab.mjs')
+  await build({
+    entryPoints: [join(ROOT, 'plugin/client/ExplorerTab.jsx')],
+    outfile,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node20'],
+    jsx: 'automatic',
+    external: EXTERNAL,
+    logLevel: 'silent',
+  })
+  return import(pathToFileURL(outfile).href)
+}
+
+/** Compiled tab module; null when the devDependencies are missing (tests skip). */
+const tab = skipReason === null ? await compileTab() : null
+
+test('the tab renders its empty state without a session', renderOpts, () => {
+  const html = renderToStaticMarkup(createElement(tab.ExplorerTab, {}))
+  assert.match(html, /class="bslx-root"/)
+  // Default palette follows the app theme.
+  assert.match(html, /data-bslx-palette="dsh"/)
+  assert.match(html, /1C/)
+  assert.match(html, /корень не найден/)
+  assert.match(html, /файл не открыт/)
+  assert.match(html, /Выбери модуль в дереве слева/)
+  assert.match(html, /Загрузка/)
+})
+
+test('the tab renders with a session and no composer actions', renderOpts, () => {
+  const html = renderToStaticMarkup(createElement(tab.ExplorerTab, { sessionId: 'session-1' }))
+  assert.match(html, /Поиск по кодовой базе/)
+  assert.match(html, /Настройки плагина|⚙/)
+  assert.doesNotMatch(html, />Чат</, 'без открытого файла цели ещё нет')
+})
+
+test('the diff and settings panels render their content', renderOpts, async () => {
+  const panels = await compilePanels()
+  const diff = { changed: true, removedCount: 1, addedCount: 2, hunks: [{ startLine: 12, removed: ['старая строка'], added: ['новая строка', 'ещё строка'], truncated: false }] }
+  const diffHtml = renderToStaticMarkup(createElement(panels.DiffPanel, { diff, onClose: () => {} }))
+  assert.match(diffHtml, /Изменения в файле/)
+  assert.match(diffHtml, /−1/)
+  assert.match(diffHtml, /\+2/)
+  assert.match(diffHtml, /@@ строка 12 @@/)
+  assert.match(diffHtml, /- старая строка/)
+  assert.match(diffHtml, /\+ новая строка/)
+  assert.equal(renderToStaticMarkup(createElement(panels.DiffPanel, { diff: null, onClose: () => {} })), '')
+
+  const settingsHtml = renderToStaticMarkup(
+    createElement(panels.SettingsPane, {
+      config: { roots: ['/base/src'], enforcement: 'soft', palette: 'vscode-dark' },
+      onSave: () => {},
+      onClose: () => {},
+      busy: false,
+      error: null,
+    }),
+  )
+  assert.match(settingsHtml, /Настройки плагина/)
+  assert.match(settingsHtml, /значение="soft"|<option value="soft" selected/)
+  assert.match(settingsHtml, /\/base\/src/)
+  // Palette picker: every preset is offered and the active one is selected.
+  assert.match(settingsHtml, /<option value="dsh">/)
+  assert.match(settingsHtml, /<option value="contrast">/)
+  assert.match(settingsHtml, /<option value="light">/)
+  assert.match(settingsHtml, /<option value="vscode-dark" selected="">/)
+})
+
+/** Compile the panels module the same way. */
+async function compilePanels() {
+  prepareOutDir()
+  const outfile = join(mkdtempSync(join(OUT_DIR, 'panels-')), 'panels.mjs')
+  await build({
+    entryPoints: [join(ROOT, 'plugin/client/panels.jsx')],
+    outfile,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node20'],
+    jsx: 'automatic',
+    external: EXTERNAL,
+    logLevel: 'silent',
+  })
+  return import(pathToFileURL(outfile).href)
+}
+
+test('the selection action button and right-click menu render', renderOpts, async () => {
+  const panels = await compilePanels()
+  const target = {
+    path: 'CommonModules/Тест/Module.bsl',
+    startLine: 2,
+    endLine: 4,
+    method: 'ОбработкаКоманды',
+    directives: ['&НаКлиенте'],
+    kind: 'selection',
+    fingerprint: 'abcdef0123456789',
+  }
+
+  const fab = renderToStaticMarkup(
+    createElement(panels.SelectionActionButton, { x: 12, y: 34, title: 'Чат: ОбработкаКоманды', onClick: () => {} }),
+  )
+  assert.match(fab, /class="bslx-fab"/)
+  assert.match(fab, /top:34px/)
+  assert.match(fab, /left:12px/)
+  assert.match(fab, />Чат</)
+  assert.match(fab, /title="Чат: ОбработкаКоманды"/)
+
+  const menu = renderToStaticMarkup(
+    createElement(panels.SelectionMenu, {
+      x: 100,
+      y: 200,
+      target,
+      containingMethod: { startLine: 2, endLine: 10 },
+      onAsk: () => {},
+      onSelectMethod: () => {},
+      containerRef: { current: null },
+    }),
+  )
+  assert.match(menu, /class="bslx-menu"/)
+  assert.match(menu, /ОбработкаКоманды · L2–L4/)
+  assert.match(menu, />Чат</)
+  assert.match(menu, /Выделить весь метод/)
+
+  // Outside a method the "select the whole method" item disappears.
+  const outside = renderToStaticMarkup(
+    createElement(panels.SelectionMenu, { x: 0, y: 0, target, containingMethod: null, onAsk: () => {}, onSelectMethod: () => {}, containerRef: { current: null } }),
+  )
+  assert.doesNotMatch(outside, /Выделить весь метод/)
+})

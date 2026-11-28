@@ -1,0 +1,749 @@
+/**
+ * The 1C explorer tab: codebase tree, highlighted module, method outline, and the
+ * targeted "ask the agent" flow.
+ *
+ * The tab is a `conversation.view` entry, which is why it receives `sessionId`
+ * and the composer's `inputActions`: the picked fragment becomes a message either
+ * pre-filled into the composer («Вставить в чат») or submitted straight away
+ * («Отправить»), and the host is told what the user is looking at through
+ * `/api/focus` so short replies stay addressed.
+ *
+ * Change review: the tab keeps the text it loaded (`baseline`) and polls
+ * `/api/stat`; when the file changes on disk (the agent just edited it) the
+ * toolbar offers «Файл изменился — показать», which re-reads the module, shows a
+ * line diff and selects the changed range.
+ *
+ * @module dsh-1c-explorer/client/ExplorerTab
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+
+import { ENFORCEMENT, buildTarget, renderPromptMessage } from '../shared/bsl-context.js'
+import { lineDiff } from '../shared/bsl-diff.js'
+import { apiDelete, apiGet, apiPost } from './api.js'
+import { createEditor, selectLines } from './editor.js'
+import { DiffPanel, SelectionActionButton, SelectionMenu, SettingsPane } from './panels.jsx'
+
+/** Rows one directory listing returns; deeper clicks re-fetch. */
+const TREE_PAGE = 500
+
+/** Listings and expansion state are keyed per root: several roots can share paths. */
+const treeKey = (rootIndex, path) => `${rootIndex}::${path}`
+/** How often the open module is checked for external changes. */
+const STALE_POLL_MS = 8000
+
+/** One tree row. */
+function TreeNode({ entry, depth, activePath, expanded, rootIndex = 0, onToggle, onOpen }) {
+  const isDir = entry.kind === 'dir'
+  const isOpen = expanded.has(`${rootIndex}::${entry.path}`)
+  return (
+    <button
+      type={'button'}
+      className={'bslx-node'}
+      data-kind={entry.kind}
+      data-active={!isDir && activePath === entry.path ? 'true' : 'false'}
+      style={{ paddingLeft: `${8 + depth * 12}px` }}
+      onClick={() => (isDir ? onToggle(entry.path) : onOpen(entry.path))}
+      title={entry.path}
+    >
+      <span className={'bslx-caret'}>{isDir ? (isOpen ? '▾' : '▸') : ''}</span>
+      <span className={'bslx-name'}>{entry.name}</span>
+    </button>
+  )
+}
+
+/** Method/region outline of the open module. */
+function OutlinePane({ outline, activeMethod, onPick }) {
+  if (outline === null) return <div className={'bslx-hint'}>Нет открытого модуля</div>
+  const regions = new Map(outline.regions.map((region) => [region.name, region]))
+  return (
+    <div className={'bslx-outline'}>
+      <div className={'bslx-outline-head'}>Методы · {outline.methods.length}</div>
+      {outline.methods.map((method) => {
+        const region = method.region.length > 0 ? regions.get(method.region[method.region.length - 1]) : undefined
+        return (
+          <button
+            type={'button'}
+            key={`${method.name}-${method.startLine}`}
+            className={'bslx-method'}
+            data-active={activeMethod !== null && activeMethod.startLine === method.startLine ? 'true' : 'false'}
+            onClick={() => onPick(method)}
+            title={`${method.kind === 'function' ? 'Функция' : 'Процедура'} ${method.name}, строки ${method.startLine}–${method.endLine}`}
+          >
+            <span className={'bslx-method-kind'}>{method.kind === 'function' ? 'Ф' : 'П'}</span>
+            <span className={'bslx-method-name'}>{method.name}</span>
+            {method.exported ? <span className={'bslx-badge'}>Экспорт</span> : null}
+            <span className={'bslx-method-lines'}>{method.startLine}</span>
+            {region === undefined ? null : <span className={'bslx-region'}>{region.name}</span>}
+          </button>
+        )
+      })}
+      {outline.methods.length === 0 ? <div className={'bslx-hint'}>В модуле нет методов</div> : null}
+    </div>
+  )
+}
+
+/** The prompt dialog for one target. */
+function AskDialog({ target, enforcement, onClose, onDraft, onSend, busy }) {
+  const [task, setTask] = useState('')
+  const [error, setError] = useState(null)
+  const areaRef = useRef(null)
+
+  useEffect(() => {
+    areaRef.current?.focus()
+  }, [])
+
+  const run = (action) => {
+    if (task.trim() === '') {
+      setError('Опиши задачу — иначе агенту нечего делать с фрагментом')
+      return
+    }
+    setError(null)
+    action(renderPromptMessage(target, { task, enforcement }))
+  }
+
+  return (
+    <div className={'bslx-modal'} role={'dialog'} aria-modal={'true'} aria-label={'Запрос к агенту'}>
+      <div className={'bslx-modal-box'}>
+        <div className={'bslx-modal-head'}>
+          <strong>Запрос по фрагменту</strong>
+          <button type={'button'} className={'bslx-icon'} onClick={onClose} aria-label={'Закрыть'}>×</button>
+        </div>
+        <div className={'bslx-chips'}>
+          <span className={'bslx-chip'}>{target.path}</span>
+          <span className={'bslx-chip'}>
+            {target.method === null
+              ? target.kind === 'file' ? 'весь файл' : 'выделение'
+              : `${target.method}${target.directives.length > 0 ? ` ${target.directives.join(' ')}` : ''}`}
+          </span>
+          <span className={'bslx-chip'}>L{target.startLine}–L{target.endLine}</span>
+          <span className={'bslx-chip'} data-kind={'mode'}>
+            {enforcement === ENFORCEMENT.strict ? 'строгий режим' : 'мягкий режим'}
+          </span>
+        </div>
+        <textarea
+          ref={areaRef}
+          className={'bslx-textarea'}
+          placeholder={'Что сделать с этим кодом? Например: добавь проверку на пустой Отказ и логирование'}
+          value={task}
+          rows={4}
+          onChange={(event) => setTask(event.target.value)}
+          onKeyDown={(event) => {
+            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+              event.preventDefault()
+              run(onSend)
+            }
+          }}
+        />
+        {error === null ? null : <div className={'bslx-error'}>{error}</div>}
+        <div className={'bslx-modal-actions'}>
+          <span className={'bslx-hint'}>Ctrl+Enter — отправить</span>
+          <button type={'button'} className={'bslx-btn'} onClick={() => run(onDraft)} disabled={busy}>
+            Вставить в чат
+          </button>
+          <button type={'button'} className={'bslx-btn bslx-btn-primary'} onClick={() => run(onSend)} disabled={busy}>
+            Отправить
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** Search across the codebase. */
+function SearchPane({ sessionId, onOpen }) {
+  const [query, setQuery] = useState('')
+  const [result, setResult] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+
+  const run = async () => {
+    if (query.trim() === '') return
+    setBusy(true)
+    setError(null)
+    try {
+      setResult(await apiGet('/search', { sessionId, q: query, limit: 200 }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+      setResult(null)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className={'bslx-search'}>
+      <div className={'bslx-search-row'}>
+        <input
+          className={'bslx-input'}
+          placeholder={'Поиск по кодовой базе…'}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') void run()
+          }}
+        />
+        <button type={'button'} className={'bslx-btn'} onClick={() => void run()} disabled={busy}>
+          {busy ? '…' : 'Найти'}
+        </button>
+      </div>
+      {error === null ? null : <div className={'bslx-error'}>{error}</div>}
+      {result === null ? null : (
+        <div className={'bslx-search-results'}>
+          <div className={'bslx-hint'}>
+            {result.hits.length} совпадений в {result.files} файлах{result.truncated ? ' (обрезано)' : ''}
+          </div>
+          {result.hits.map((hit) => (
+            <button
+              type={'button'}
+              key={`${hit.root}:${hit.path}:${hit.line}`}
+              className={'bslx-hit'}
+              onClick={() => onOpen(hit.path, hit.line)}
+              title={`${hit.path}:${hit.line}`}
+            >
+              <span className={'bslx-hit-path'}>{hit.path}</span>
+              <span className={'bslx-hit-line'}>{hit.line}</span>
+              <span className={'bslx-hit-text'}>{hit.text.trim().slice(0, 160)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * The tab body.
+ * @param {object} props - slot props.
+ * @param {string} props.sessionId - current session.
+ * @param {{ setDraft: Function, submit: Function }} [props.inputActions] - composer actions.
+ */
+export function ExplorerTab({ sessionId, inputActions }) {
+  const [roots, setRoots] = useState([])
+  const [activeRoot, setActiveRoot] = useState(0)
+  const [listings, setListings] = useState(() => new Map())
+  const [expanded, setExpanded] = useState(() => new Set())
+  const [activePath, setActivePath] = useState(null)
+  const [doc, setDoc] = useState(null)
+  const [baseline, setBaseline] = useState(null)
+  const [diff, setDiff] = useState(null)
+  const [stale, setStale] = useState(false)
+  const [selection, setSelection] = useState(null)
+  const [activeMethod, setActiveMethod] = useState(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [settings, setSettings] = useState({ open: false, busy: false, error: null })
+  const [config, setConfig] = useState(null)
+  const [notice, setNotice] = useState(null)
+  const [error, setError] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [enforcement, setEnforcement] = useState(ENFORCEMENT.strict)
+  const [palette, setPalette] = useState('dsh')
+  const rootRef = useRef(null)
+  const wrapRef = useRef(null)
+  const menuRef = useRef(null)
+  const editorHost = useRef(null)
+  const editorView = useRef(null)
+  /** Where the floating "ask the agent" button sits, in editor-wrap coordinates. */
+  const [anchor, setAnchor] = useState(null)
+  /** Where the right-click menu sits, in editor-wrap coordinates. */
+  const [menu, setMenu] = useState(null)
+
+  /** Load the roots, the config and the top-level listing once per session. */
+  const bootstrap = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      const [rootsBody, configBody] = await Promise.all([
+        apiGet('/roots', { sessionId }),
+        apiGet('/config'),
+      ])
+      const available = rootsBody.roots.filter((entry) => entry.available)
+      setRoots(available)
+      setConfig(configBody.config ?? null)
+      if (configBody.config?.enforcement !== undefined) setEnforcement(configBody.config.enforcement)
+      if (typeof configBody.config?.palette === 'string') setPalette(configBody.config.palette)
+      const tree = await apiGet('/tree', { sessionId, root: available[0]?.path, path: '' })
+      setListings(new Map([[treeKey(0, ''), tree.entries.slice(0, TREE_PAGE)]]))
+      setExpanded(new Set())
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setLoading(false)
+    }
+  }, [sessionId])
+
+  useEffect(() => {
+    void bootstrap()
+  }, [bootstrap])
+
+  /** Expand/collapse a directory, fetching its listing on first open. */
+  const toggle = useCallback(
+    (path) => {
+      const key = treeKey(activeRoot, path)
+      setExpanded((current) => {
+        const next = new Set(current)
+        if (next.has(key)) {
+          next.delete(key)
+          return next
+        }
+        next.add(key)
+        if (!listings.has(key)) {
+          void apiGet('/tree', { sessionId, root: roots[activeRoot]?.path, path })
+            .then((body) => setListings((prev) => new Map(prev).set(key, body.entries.slice(0, TREE_PAGE))))
+            .catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)))
+        }
+        return next
+      })
+    },
+    [activeRoot, listings, roots, sessionId],
+  )
+
+  /** Switch the active codebase root (published roots can be several). */
+  const switchRoot = useCallback(
+    (index) => {
+      setActiveRoot(index)
+      setExpanded(new Set())
+      setError(null)
+      void apiGet('/tree', { sessionId, root: roots[index]?.path, path: '' })
+        .then((body) => setListings(new Map([[treeKey(index, ''), body.entries.slice(0, TREE_PAGE)]])))
+        .catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)))
+    },
+    [roots, sessionId],
+  )
+
+  /** Apply one freshly read module (open and refresh share this). */
+  const applyDocument = useCallback((body, focusLine) => {
+    setActivePath(body.path)
+    setDoc(body)
+    setBaseline({ text: body.text, mtime: body.mtime, hash: body.hash })
+    setStale(false)
+    setSelection({ startLine: focusLine ?? 1, endLine: focusLine ?? 1, empty: true })
+    setActiveMethod(null)
+  }, [])
+
+  /** Open a module: read it, keep the outline the host parsed. */
+  const openFile = useCallback(
+    async (path, focusLine = null) => {
+      setError(null)
+      setNotice(null)
+      setDiff(null)
+      try {
+        applyDocument(await apiGet('/file', { sessionId, root: roots[activeRoot]?.path, path }), focusLine)
+      } catch (cause) {
+        setDoc(null)
+        setBaseline(null)
+        setError(cause instanceof Error ? cause.message : String(cause))
+      }
+    },
+    [applyDocument, activeRoot, roots, sessionId],
+  )
+
+  /**
+   * Re-read the open module. When the text changed, show the diff and select the
+   * changed range — this is how the user sees what the agent did.
+   */
+  const refreshFile = useCallback(
+    async ({ silent = false } = {}) => {
+      if (activePath === null) return
+      setError(null)
+      try {
+        const body = await apiGet('/file', { sessionId, root: roots[activeRoot]?.path, path: activePath })
+        const changes = baseline === null ? { changed: false } : lineDiff(baseline.text, body.text)
+        setDoc(body)
+        setBaseline({ text: body.text, mtime: body.mtime, hash: body.hash })
+        setStale(false)
+        setDiff(changes.changed ? changes : null)
+        if (changes.changed) {
+          const hunk = changes.hunks[0]
+          const startLine = Math.max(1, hunk.startLine)
+          const endLine = Math.max(startLine, hunk.startLine + Math.max(0, hunk.added.length - 1))
+          setSelection({ startLine, endLine, empty: false })
+          setNotice(`Файл изменился: −${changes.removedCount} / +${changes.addedCount}`)
+        } else if (!silent) {
+          setNotice('Изменений нет')
+        }
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause))
+      }
+    },
+    [activePath, activeRoot, baseline, roots, sessionId],
+  )
+
+  /**
+   * Convert viewport coordinates into the editor wrap's coordinate space, keeping
+   * a floating control fully inside it.
+   * @param {{ left: number, top: number, bottom: number }} coords - viewport coords.
+   * @param {{ width: number, height: number }} size - the control's approximate size.
+   */
+  const toLocal = useCallback((coords, size) => {
+    const rect = wrapRef.current?.getBoundingClientRect()
+    if (rect === undefined) return null
+    return {
+      x: Math.max(4, Math.min(coords.left - rect.left, rect.width - size.width - 4)),
+      y: Math.max(4, Math.min(coords.bottom - rect.top + 6, rect.height - size.height - 4)),
+    }
+  }, [])
+
+  /** The editor's selection anchor moved (or vanished). */
+  const handleSelectionAnchor = useCallback(
+    (coords) => setAnchor(coords === null ? null : toLocal(coords, { width: 168, height: 30 })),
+    [toLocal],
+  )
+
+  /** Right-click on a live selection: offer the same action as the floating button. */
+  const handleContextMenu = useCallback(
+    (at) => setMenu(toLocal({ left: at.x, top: at.y, bottom: at.y }, { width: 232, height: 74 })),
+    [toLocal],
+  )
+
+  /** Recreate the editor whenever the document changes. */
+  useEffect(() => {
+    if (editorHost.current === null) return undefined
+    editorView.current?.destroy()
+    editorView.current = null
+    if (doc === null) return undefined
+    const view = createEditor({
+      parent: editorHost.current,
+      text: doc.text,
+      onSelection: (next) => setSelection(next),
+      onSelectionAnchor: handleSelectionAnchor,
+      onContextMenu: handleContextMenu,
+    })
+    editorView.current = view
+    const initial = selection?.startLine ?? 1
+    selectLines(view, initial, initial)
+    return () => {
+      view.destroy()
+      editorView.current = null
+    }
+    // `selection` is intentionally not a dependency: it is applied once on open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc])
+
+  /** Poll the open module's mtime so an agent edit does not go unnoticed. */
+  useEffect(() => {
+    if (activePath === null || baseline === null) return undefined
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void apiGet('/stat', { sessionId, root: roots[activeRoot]?.path, path: activePath })
+        .then((body) => {
+          if (body.mtime !== baseline.mtime) setStale(true)
+        })
+        .catch(() => {})
+    }, STALE_POLL_MS)
+    return () => clearInterval(timer)
+  }, [activePath, activeRoot, baseline, roots, sessionId])
+
+  /** The method that contains the current selection, if any. */
+  const containingMethod = useMemo(() => {
+    if (doc === null || selection === null) return null
+    const methods = doc.outline?.methods ?? []
+    return (
+      methods.find((method) => method.startLine <= selection.startLine && method.endLine >= selection.endLine) ?? null
+    )
+  }, [doc, selection])
+
+  /** What would be sent to the agent right now. */
+  const target = useMemo(() => {
+    if (doc === null) return null
+    // A collapsed cursor inside a method means "this whole method"; so does a
+    // selection that covers exactly the method (a click in the outline). Any other
+    // selection stays a fragment of the containing method.
+    const selectionResolvesToMethod =
+      containingMethod !== null
+      && (selection === null
+        || selection.empty
+        || (selection.startLine === containingMethod.startLine && selection.endLine === containingMethod.endLine))
+    if (selectionResolvesToMethod) {
+      return buildTarget({
+        path: doc.path,
+        root: doc.root,
+        text: doc.text,
+        startLine: containingMethod.startLine,
+        endLine: containingMethod.endLine,
+        method: containingMethod,
+        kind: 'method',
+      })
+    }
+    if (selection === null) return null
+    return buildTarget({
+      path: doc.path,
+      root: doc.root,
+      text: doc.text,
+      startLine: selection.startLine,
+      endLine: selection.endLine,
+      method: containingMethod,
+      kind: 'selection',
+    })
+  }, [doc, selection, containingMethod])
+
+  /** Tell the host which fragment the user is looking at. */
+  useEffect(() => {
+    if (sessionId === undefined) return undefined
+    if (target === null) {
+      void apiDelete('/focus', { sessionId }).catch(() => {})
+      return undefined
+    }
+    const timer = setTimeout(() => {
+      void apiPost('/focus', {
+        sessionId,
+        target: {
+          path: target.path,
+          root: target.root,
+          startLine: target.startLine,
+          endLine: target.endLine,
+          method: target.method,
+          directives: target.directives,
+          exported: target.exported,
+          kind: target.kind,
+          fingerprint: target.fingerprint,
+        },
+      }).catch(() => {})
+    }, 250)
+    return () => clearTimeout(timer)
+  }, [target, sessionId])
+
+  useEffect(() => () => { void apiDelete('/focus', { sessionId }).catch(() => {}) }, [sessionId])
+
+  /** Pick a whole method from the outline. */
+  const pickMethod = useCallback(
+    (method) => {
+      setActiveMethod(method)
+      if (editorView.current !== null) selectLines(editorView.current, method.startLine, method.endLine)
+    },
+    [],
+  )
+
+  /** Tab keyboard: Alt+↑/↓ walks methods, Escape closes the popovers. */
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      const root = rootRef.current
+      if (root === null || event.target === null || !root.contains(event.target)) return
+      if (event.key === 'Escape') {
+        setDialogOpen(false)
+        setMenu(null)
+        setSettings((current) => (current.open ? { open: false, busy: false, error: null } : current))
+        return
+      }
+      if (!event.altKey || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
+      const methods = doc?.outline?.methods ?? []
+      if (methods.length === 0) return
+      event.preventDefault()
+      const index = activeMethod === null ? -1 : methods.findIndex((method) => method.startLine === activeMethod.startLine)
+      const nextIndex = event.key === 'ArrowDown'
+        ? Math.min(methods.length - 1, index + 1)
+        : Math.max(0, index <= 0 ? 0 : index - 1)
+      pickMethod(methods[nextIndex])
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [doc, activeMethod, pickMethod])
+
+  /** Deliver the composed message to the composer. */
+  const deliver = useCallback(
+    (text, mode) => {
+      if (inputActions === undefined) {
+        setError('Композер недоступен в этой вкладке — скопируй текст запроса вручную')
+        return
+      }
+      inputActions.setDraft(text)
+      if (mode === 'send') inputActions.submit()
+      setDialogOpen(false)
+      setNotice(mode === 'send' ? 'Запрос отправлен — ответ ищи во вкладке Chat' : 'Запрос вставлен в поле ввода — допиши и отправь')
+    },
+    [inputActions],
+  )
+
+  /** A click outside the context menu (or scrolling away) dismisses it. */
+  useEffect(() => {
+    if (menu === null) return undefined
+    const onPointerDown = (event) => {
+      if (menuRef.current !== null && event.target instanceof Node && menuRef.current.contains(event.target)) return
+      setMenu(null)
+    }
+    const onScroll = () => setMenu(null)
+    window.addEventListener('mousedown', onPointerDown, true)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown, true)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [menu])
+
+  /** Persist settings through the host (this also switches the tool set). */
+  const saveSettings = useCallback(
+    async (patch) => {
+      setSettings((current) => ({ ...current, busy: true, error: null }))
+      try {
+        const body = await apiPost('/config', patch)
+        setConfig(body.config)
+        setEnforcement(body.config.enforcement)
+        if (typeof body.config.palette === 'string') setPalette(body.config.palette)
+        setSettings({ open: false, busy: false, error: null })
+        setNotice(`Настройки сохранены: режим ${body.config.enforcement === ENFORCEMENT.strict ? 'строгий' : 'мягкий'}`)
+        await bootstrap()
+        if (activePath !== null) await openFile(activePath)
+      } catch (cause) {
+        setSettings((current) => ({ ...current, busy: false, error: cause instanceof Error ? cause.message : String(cause) }))
+      }
+    },
+    [bootstrap, openFile, activePath],
+  )
+
+  return (
+    <div className={'bslx-root'} ref={rootRef} data-bslx-palette={palette}>
+      <div className={'bslx-side'}>
+        <div className={'bslx-side-head'}>
+          <strong>1C</strong>
+          {roots.length > 1 ? (
+            <select
+              className={'bslx-root-select'}
+              value={String(activeRoot)}
+              title={'Корень кодовой базы'}
+              onChange={(event) => switchRoot(Number(event.target.value))}
+            >
+              {roots.map((root, index) => (
+                <option key={root.path} value={String(index)}>{root.path}</option>
+              ))}
+            </select>
+          ) : (
+            <span className={'bslx-root-path'} title={roots[0]?.path ?? ''}>{roots[0]?.path ?? 'корень не найден'}</span>
+          )}
+          <button type={'button'} className={'bslx-icon'} title={'Обновить'} onClick={() => void bootstrap()}>⟳</button>
+        </div>
+        <SearchPane sessionId={sessionId} onOpen={(path, line) => void openFile(path, line)} />
+        <div className={'bslx-tree'}>
+          {error !== null && doc === null ? <div className={'bslx-error'}>{error}</div> : null}
+          {loading ? <div className={'bslx-hint'}>Загрузка…</div> : null}
+          {(() => {
+            const renderLevel = (parentPath, depth) => {
+              const listing = listings.get(treeKey(activeRoot, parentPath))
+              if (listing === undefined) return null
+              return listing.map((entry) => (
+                <div key={entry.path}>
+                  <TreeNode
+                    entry={entry}
+                    depth={depth}
+                    activePath={activePath}
+                    expanded={expanded}
+                    rootIndex={activeRoot}
+                    onToggle={toggle}
+                    onOpen={(path) => void openFile(path)}
+                  />
+                  {entry.kind === 'dir' && expanded.has(treeKey(activeRoot, entry.path))
+                    ? renderLevel(entry.path, depth + 1)
+                    : null}
+                </div>
+              ))
+            }
+            return renderLevel('', 0)
+          })()}
+        </div>
+      </div>
+
+      <div className={'bslx-main'}>
+        <div className={'bslx-bar'}>
+          <span className={'bslx-path'} title={doc?.path ?? ''}>{doc?.path ?? 'файл не открыт'}</span>
+          {stale ? (
+            <button type={'button'} className={'bslx-btn bslx-btn-warn'} onClick={() => void refreshFile()}>
+              Файл изменился — показать
+            </button>
+          ) : null}
+          {target === null ? null : (
+            <>
+              <span className={'bslx-target'}>
+                {target.method === null ? (target.kind === 'file' ? 'весь файл' : 'выделение') : target.method}
+                {' · '}L{target.startLine}–L{target.endLine}
+              </span>
+              <button
+                type={'button'}
+                className={'bslx-btn bslx-btn-primary'}
+                title={'Отправить фрагмент в чат агенту'}
+                onClick={() => setDialogOpen(true)}
+              >
+                Чат
+              </button>
+            </>
+          )}
+          <button
+            type={'button'}
+            className={'bslx-btn'}
+            title={'Перечитать файл и показать изменения'}
+            onClick={() => void refreshFile()}
+            disabled={activePath === null}
+          >
+            Обновить файл
+          </button>
+          <button
+            type={'button'}
+            className={'bslx-icon'}
+            title={'Настройки плагина'}
+            onClick={() => setSettings({ open: !settings.open, busy: false, error: null })}
+          >
+            ⚙
+          </button>
+        </div>
+        {notice === null ? null : <div className={'bslx-notice'}>{notice}</div>}
+        {error !== null && doc !== null ? <div className={'bslx-error'}>{error}</div> : null}
+        {settings.open ? (
+          <SettingsPane
+            config={config}
+            busy={settings.busy}
+            error={settings.error}
+            onSave={(patch) => void saveSettings(patch)}
+            onClose={() => setSettings({ open: false, busy: false, error: null })}
+          />
+        ) : null}
+        <DiffPanel diff={diff} onClose={() => setDiff(null)} />
+        <div className={'bslx-editor-wrap'} ref={wrapRef}>
+          <div className={'bslx-editor'} ref={editorHost}>
+            {doc === null ? <div className={'bslx-hint'}>Выбери модуль в дереве слева или найди строку поиском</div> : null}
+          </div>
+          {anchor !== null && !dialogOpen && target !== null ? (
+            <SelectionActionButton
+              x={anchor.x}
+              y={anchor.y}
+              title={`Чат: ${target.method ?? 'выделение'} · L${target.startLine}–L${target.endLine}`}
+              onClick={() => {
+                setMenu(null)
+                setDialogOpen(true)
+              }}
+            />
+          ) : null}
+          {menu !== null && target !== null ? (
+            <SelectionMenu
+              x={menu.x}
+              y={menu.y}
+              target={target}
+              containingMethod={containingMethod}
+              containerRef={menuRef}
+              onAsk={() => {
+                setMenu(null)
+                setDialogOpen(true)
+              }}
+              onSelectMethod={() => {
+                setMenu(null)
+                if (containingMethod !== null) pickMethod(containingMethod)
+              }}
+            />
+          ) : null}
+        </div>
+      </div>
+
+      <div className={'bslx-outline-pane'}>
+        <OutlinePane outline={doc?.outline ?? null} activeMethod={activeMethod} onPick={pickMethod} />
+      </div>
+
+      {dialogOpen && target !== null ? (
+        <AskDialog
+          target={target}
+          enforcement={enforcement}
+          busy={false}
+          onClose={() => setDialogOpen(false)}
+          onDraft={(text) => deliver(text, 'draft')}
+          onSend={(text) => deliver(text, 'send')}
+        />
+      ) : null}
+    </div>
+  )
+}
