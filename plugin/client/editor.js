@@ -373,19 +373,25 @@ export function emitSelectionAnchor(view, onAnchor) {
 }
 
 /**
- * Describe the current selection as 1-based lines.
+ * Describe the current selection as 1-based lines, plus the caret itself.
+ *
+ * The caret is what a rebuilt panel puts back: lines alone would land on the
+ * start of the line, not where the user was typing.
+ *
  * @param {EditorView} view - editor view.
- * @returns {{ startLine: number, endLine: number, empty: boolean, from: number, to: number }} selection info.
+ * @returns {{ startLine: number, endLine: number, empty: boolean, from: number, to: number, cursor: { line: number, ch: number } }} selection info.
  */
 export function currentSelection(view) {
   const range = view.state.selection.main
   const text = view.state.doc
+  const headLine = text.lineAt(range.head)
   return {
     startLine: text.lineAt(range.from).number,
     endLine: text.lineAt(range.to).number,
     empty: range.empty,
     from: range.from,
     to: range.to,
+    cursor: { line: headLine.number, ch: range.head - headLine.from },
   }
 }
 
@@ -399,17 +405,22 @@ export function currentSelection(view) {
  * @param {(anchor: { left: number, top: number, bottom: number } | null) => void} [options.onSelectionAnchor] - selection position callback (viewport coordinates).
  * @param {(at: { x: number, y: number }) => void} [options.onContextMenu] - right-click on a live selection.
  * @param {(text: string) => void} [options.onChange] - the user typed: current text, `\n`-separated.
+ * @param {(scrollTop: number) => void} [options.onScroll] - the editor scrolled to this offset.
  * @param {() => void} [options.onSave] - Ctrl/Cmd+S inside the editor.
  * @returns {EditorView} the view.
  */
-export function createEditor({ parent, text, onSelection, onSelectionAnchor, onContextMenu, onChange, onSave }) {
+export function createEditor({ parent, text, onSelection, onSelectionAnchor, onContextMenu, onChange, onScroll, onSave }) {
   const view = new EditorView({
-    state: stateFor({ onSelection, onSelectionAnchor, onContextMenu, onChange, onSave }, text),
+    state: stateFor({ onSelection, onSelectionAnchor, onContextMenu, onChange, onScroll, onSave }, text),
     parent,
   })
   // Scrolling moves the selection without dispatching an update, so the floating
-  // button has to follow the text rather than stay where it was measured.
-  view.scrollDOM.addEventListener('scroll', () => emitSelectionAnchor(view, onSelectionAnchor), { passive: true })
+  // button has to follow the text rather than stay where it was measured. The
+  // offset is reported for the same reason: a rebuilt panel returns to it.
+  view.scrollDOM.addEventListener('scroll', () => {
+    emitSelectionAnchor(view, onSelectionAnchor)
+    onScroll?.(view.scrollDOM.scrollTop)
+  }, { passive: true })
   return view
 }
 
@@ -444,4 +455,31 @@ export function selectLines(view, startLine, endLine) {
     effects: EditorView.scrollIntoView(from, { y: 'center' }),
   })
   view.focus()
+}
+
+/**
+ * Put the caret (and the scroll offset) back where a previous view left them.
+ *
+ * Deliberately does NOT focus the editor: the panel is rebuilt during a chat
+ * switch, and stealing focus from the composer would be worse than showing the
+ * caret without a blinking cursor. The offset is re-applied after the first
+ * layout pass, because CodeMirror measures its content after construction and
+ * that can reset a scroll set too early.
+ *
+ * @param {EditorView} view - editor view.
+ * @param {{ cursor?: { line: number, ch: number } | null, scrollTop?: number }} [position] - saved caret and offset.
+ */
+export function restoreEditorPosition(view, { cursor = null, scrollTop = 0 } = {}) {
+  const doc = view.state.doc
+  const lineNumber = Math.max(1, Math.min(Number.isFinite(cursor?.line) ? cursor.line : 1, doc.lines))
+  const line = doc.line(lineNumber)
+  const ch = Math.max(0, Math.min(Number.isFinite(cursor?.ch) ? cursor.ch : 0, line.length))
+  view.dispatch({ selection: { anchor: line.from + ch } })
+  const top = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0
+  view.scrollDOM.scrollTop = top
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (view.dom?.isConnected !== false) view.scrollDOM.scrollTop = top
+    })
+  }
 }

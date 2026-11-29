@@ -21,6 +21,11 @@
  *     (`/api/git/diff`). The same `HEAD` text marks added/removed/changed lines in
  *     the editor while the user types.
  *
+ * Reading position: the panel remembers the open module, the expanded folders and
+ * the caret per codebase root (`./view-state.js`). Switching chats in the same
+ * workspace finds that view again, so the file does not close and the caret stays
+ * where it was; the snapshot lives in memory only and never on disk.
+ *
  * @module dsh-1c-explorer/client/ExplorerTab
  */
 
@@ -29,7 +34,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ENFORCEMENT, buildTarget, renderPromptMessage } from '../shared/bsl-context.js'
 import { diffLines, lineDiff, lineMarks } from '../shared/bsl-diff.js'
 import { apiDelete, apiGet, apiPost } from './api.js'
-import { applyDiffMarks, createEditor, resetEditorText, selectLines } from './editor.js'
+import { applyDiffMarks, createEditor, resetEditorText, restoreEditorPosition, selectLines } from './editor.js'
 import {
   ChangesPane,
   DiffPanel,
@@ -39,6 +44,7 @@ import {
   SelectionMenu,
   SettingsPane,
 } from './panels.jsx'
+import { expandedPaths, pickView, rememberView } from './view-state.js'
 
 /** Rows one directory listing returns; deeper clicks re-fetch. */
 const TREE_PAGE = 500
@@ -589,6 +595,20 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
    * methods sits instead of a fixed ratio.
    */
   const [outlineShare, setOutlineShare] = useState(OUTLINE_SHARE_DEFAULT)
+  /** Caret position from the last selection update; a rebuilt panel puts it back. */
+  const cursorRef = useRef(null)
+  /** Editor scroll offset from the last scroll event. */
+  const scrollRef = useRef(0)
+  /** Unsaved editor text, kept only while it differs from the disk version. */
+  const liveTextRef = useRef(null)
+  /** Caret and offset for the module whose state is about to arrive. */
+  const pendingPosition = useRef(null)
+  /** Latest snapshot getter; read on unmount, when the editor view may be gone. */
+  const captureRef = useRef(() => null)
+  /** Set on mount and on a session switch: re-apply the saved view once roots are known. */
+  const restorePending = useRef(true)
+  /** Session whose root list is currently in `roots` (guards the restore effect). */
+  const rootsSession = useRef(null)
 
   /**
    * Load the roots, the config and the top-level listing once per session.
@@ -603,6 +623,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         apiGet('/config'),
       ])
       const available = rootsBody.roots.filter((entry) => entry.available)
+      rootsSession.current = sessionId
       setRoots(available)
       setConfig(configBody.config ?? null)
       if (configBody.config?.enforcement !== undefined) setEnforcement(configBody.config.enforcement)
@@ -623,13 +644,8 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     void bootstrap()
   }, [bootstrap])
 
-  /**
-   * If the tab is reused for another session, its buffer belongs to the old one:
-   * drop it instead of letting the next session inherit unsaved text.
-   */
-  useEffect(() => {
-    if (sessionRef.current === sessionId) return
-    sessionRef.current = sessionId
+  /** Drop the open module: its root is not available in the current session. */
+  const clearDocument = useCallback(() => {
     setDoc(null)
     setBaseline(null)
     setActivePath(null)
@@ -640,7 +656,64 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     setDirty(false)
     setSaveConflict(null)
     setStale(false)
-  }, [sessionId])
+    setSelection(null)
+    setActiveMethod(null)
+    cursorRef.current = null
+    liveTextRef.current = null
+    pendingPosition.current = null
+  }, [])
+
+  /**
+   * Snapshot of what the panel shows: the open module, the expanded folders, the
+   * caret and the unsaved buffer. Keyed by codebase root, so a chat in the same
+   * workspace finds it and a chat in another workspace does not.
+   */
+  const captureView = useCallback(() => {
+    const rootPath = roots[activeRoot]?.path
+    if (typeof rootPath !== 'string' || rootPath === '') return null
+    const view = editorView.current
+    return {
+      rootPath,
+      expanded: expandedPaths(expanded, activeRoot),
+      activePath: doc === null ? null : doc.path,
+      cursor: cursorRef.current,
+      scrollTop: view === null ? scrollRef.current : view.scrollDOM.scrollTop,
+      pane,
+      outlineOpen,
+      outlineShare,
+      draft: dirty ? liveTextRef.current : null,
+      baseHash: baseline === null ? null : baseline.hash,
+    }
+  }, [activeRoot, baseline, dirty, doc, expanded, outlineOpen, outlineShare, pane, roots])
+
+  // The unmount saver runs with the closure of the last render, before/after the
+  // editor is destroyed — either way the snapshot is already in `captureRef`.
+  useEffect(() => {
+    captureRef.current = captureView
+  })
+
+  /**
+   * A chat switch must not close the panel.
+   *
+   * The view is remembered and re-applied once the new session's roots are known
+   * (see the restore effect). Meanwhile the document stays on screen, so a switch
+   * inside one workspace does not even re-read the file: the caret, the selection
+   * and the undo history survive because the editor is never rebuilt.
+   */
+  useEffect(() => {
+    if (sessionRef.current === sessionId) return
+    sessionRef.current = sessionId
+    const view = captureRef.current()
+    if (view !== null) rememberView(layout, view)
+    restorePending.current = true
+  }, [layout, sessionId])
+
+  // The framework may unmount the panel body on a switch (or when the tab is
+  // closed): keep the last view in memory so the next mount restores it.
+  useEffect(() => () => {
+    const view = captureRef.current()
+    if (view !== null) rememberView(layout, view)
+  }, [layout])
 
   /**
    * Run one root-scoped request, healing a stale root once.
@@ -692,6 +765,37 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       })
     },
     [activeRoot, listings, roots, sessionId],
+  )
+
+  /**
+   * Reload the tree of one root: the top level plus every folder a remembered
+   * view had expanded. `bootstrap` replaces the listing map and collapses the
+   * set, so a restored view has to bring its own tree back.
+   *
+   * @param {number} index - root index in `roots`.
+   * @param {string[]} paths - expanded folders relative to the root.
+   */
+  const loadTree = useCallback(
+    async (index, paths) => {
+      const root = roots[index]?.path
+      if (typeof root !== 'string' || root === '') return
+      const wanted = [...new Set(
+        (Array.isArray(paths) ? paths : []).filter((path) => typeof path === 'string' && path !== ''),
+      )]
+      const requests = [
+        apiGet('/tree', { sessionId, root, path: '' })
+          .then((body) => [treeKey(index, ''), body.entries.slice(0, TREE_PAGE)]),
+        ...wanted.map((path) => apiGet('/tree', { sessionId, root, path })
+          .then((body) => [treeKey(index, path), body.entries.slice(0, TREE_PAGE)])
+          // A folder that disappeared only loses its children; the rest of the
+          // tree still has to come back.
+          .catch(() => null)),
+      ]
+      const answers = (await Promise.all(requests)).filter((entry) => entry !== null)
+      setListings(new Map(answers))
+      setExpanded(new Set(wanted.map((path) => treeKey(index, path))))
+    },
+    [roots, sessionId],
   )
 
   /**
@@ -756,18 +860,32 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     [roots, sessionId],
   )
 
-  /** Apply one freshly read module (open and refresh share this). */
-  const applyDocument = useCallback((body, focusLine) => {
+  /**
+   * Apply one freshly read module (open and refresh share this).
+   *
+   * `bufferText` is an unsaved editor buffer that belongs to this module (a view
+   * restored after a chat switch): the document keeps it, while the baseline
+   * stays the version on disk so the dirty flag and the save guard stay honest.
+   *
+   * @param {object} body - `/file` answer.
+   * @param {number | null} focusLine - line to select when the editor opens.
+   * @param {string | null} [bufferText] - unsaved text to show instead of `body.text`.
+   */
+  const applyDocument = useCallback((body, focusLine, bufferText = null) => {
     setActivePath(body.path)
-    setDoc(body)
+    setDoc(bufferText === null ? body : { ...body, text: bufferText })
     setBaseline({ text: body.text, mtime: body.mtime, hash: body.hash })
     setStale(false)
-    setDirty(false)
+    setDirty(bufferText !== null)
     setSaveConflict(null)
     setGitMarks({ added: [], modified: [], removedAt: [] })
     setGitBaseError(null)
     setSelection({ startLine: focusLine ?? 1, endLine: focusLine ?? 1, empty: true })
     setActiveMethod(null)
+    // The editor is about to be rebuilt for this module; until its first
+    // selection event, the old caret belongs to the previous file.
+    cursorRef.current = null
+    liveTextRef.current = bufferText
   }, [])
 
   /** Ask before throwing away typed-but-unsaved text. */
@@ -806,6 +924,105 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     [sessionId, withFreshRoot],
   )
 
+  /**
+   * Open the module of a remembered view and put the caret back.
+   *
+   * The remembered hash, not the freshly read one, guards the save: a draft that
+   * was typed before an agent edited the file must still be refused as
+   * `FILE_CHANGED` instead of silently overwriting the agent's change.
+   *
+   * @param {object} view - remembered view (`activePath`, `cursor`, `draft`, …).
+   * @param {string} rootPath - allowed root the path belongs to.
+   */
+  const openFromView = useCallback(
+    async (view, rootPath) => {
+      try {
+        const body = await apiGet('/file', { sessionId, root: rootPath, path: view.activePath })
+        const draft = typeof view.draft === 'string' && lfText(view.draft) !== lfText(body.text) ? view.draft : null
+        pendingPosition.current = {
+          docKey: `${body.root}::${body.path}`,
+          cursor: view.cursor ?? null,
+          scrollTop: Number.isFinite(view.scrollTop) ? view.scrollTop : 0,
+        }
+        const restored = draft !== null && typeof view.baseHash === 'string' ? { ...body, hash: view.baseHash } : body
+        applyDocument(restored, null, draft)
+        if (isSidebar) setPane(view.pane === 'tree' ? 'tree' : 'code')
+        void loadGitBase(body.path, body.root)
+      } catch (cause) {
+        setDoc(null)
+        setBaseline(null)
+        setError(cause instanceof Error ? cause.message : String(cause))
+      }
+    },
+    [applyDocument, isSidebar, loadGitBase, sessionId],
+  )
+
+  /**
+   * Re-apply a remembered view once the new session's roots are known.
+   *
+   * An open module whose root is still allowed stays exactly where it is: the
+   * editor is not rebuilt, so the caret, the selection and the undo history
+   * survive a chat switch, and only the tree (which `bootstrap` replaced) is
+   * reloaded. When the root is gone, the module is dropped and the remembered
+   * view of an allowed root is opened in its place.
+   *
+   * @param {object | null} view - view chosen for this session's roots.
+   */
+  const rebuildView = useCallback(
+    async (view) => {
+      const docRoot = doc === null ? null : doc.root
+      const docIndex = docRoot === null ? -1 : roots.findIndex((root) => root.path === docRoot)
+      const keep = docIndex >= 0
+      if (doc !== null && !keep) clearDocument()
+      let index = keep
+        ? docIndex
+        : (view === null ? -1 : roots.findIndex((root) => root.path === view.rootPath))
+      if (index < 0) index = 0
+      const rootPath = roots[index]?.path
+      // The remembered view of the root actually on screen: `view` may have been
+      // chosen for another root while an open module still wins.
+      const target = view !== null && view.rootPath === rootPath ? view : pickView(layout, [rootPath])
+      setActiveRoot(index)
+      if (target === null) {
+        if (index !== activeRoot || listings.get(treeKey(index, '')) === undefined) {
+          try {
+            await loadTree(index, [])
+          } catch (cause) {
+            setError(cause instanceof Error ? cause.message : String(cause))
+          }
+        }
+        return
+      }
+      if (target.pane === 'code' || target.pane === 'tree') setPane(target.pane)
+      if (typeof target.outlineOpen === 'boolean') setOutlineOpen(target.outlineOpen)
+      if (Number.isFinite(target.outlineShare)) setOutlineShare(clampOutlineShare(target.outlineShare))
+      try {
+        await loadTree(index, target.expanded)
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause))
+      }
+      if (!keep && typeof target.activePath === 'string') await openFromView(target, rootPath)
+    },
+    [activeRoot, clearDocument, doc, layout, listings, loadTree, openFromView, roots],
+  )
+
+  /**
+   * After a session switch (or on mount) the roots are known only when bootstrap
+   * settles, so the remembered view is applied then. A first-ever mount has
+   * nothing to restore; a manual ⟳ must not re-apply an old view either, hence
+   * the one-shot flag.
+   */
+  useEffect(() => {
+    if (!restorePending.current || loading) return
+    if (rootsSession.current !== sessionId) return
+    restorePending.current = false
+    if (roots.length === 0) {
+      if (doc !== null) clearDocument()
+      return
+    }
+    void rebuildView(pickView(layout, roots.map((root) => root.path)))
+  }, [clearDocument, doc, layout, loading, rebuildView, roots, sessionId])
+
   /** Open a module: read it, keep the outline the host parsed. */
   const openFile = useCallback(
     async (path, focusLine = null) => {
@@ -816,6 +1033,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       setDiff(null)
       setDiffView(null)
       setSaveConflict(null)
+      pendingPosition.current = null
       if (isSidebar) setPane('code')
       try {
         const body = await apiGet('/file', { sessionId, root: roots[activeRoot]?.path, path })
@@ -824,6 +1042,8 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       } catch (cause) {
         setDoc(null)
         setBaseline(null)
+        cursorRef.current = null
+        liveTextRef.current = null
         setError(cause instanceof Error ? cause.message : String(cause))
       }
     },
@@ -956,7 +1176,12 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   /** The user typed: refresh the dirty flag and schedule the git marks. */
   const handleEditorChange = useCallback((text) => {
     const base = baselineRef.current
-    setDirty(base === null ? false : lfText(text) !== lfText(base.text))
+    const changed = base === null ? false : lfText(text) !== lfText(base.text)
+    // The buffer itself is the only copy of an unsaved edit: keep it while it
+    // differs from disk so a chat switch (which may rebuild this panel) can put
+    // the text back.
+    liveTextRef.current = changed ? text : null
+    setDirty(changed)
     setDocVersion((version) => version + 1)
   }, [])
 
@@ -1056,10 +1281,16 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   // so this effect is declared above the creation effect.
   useEffect(() => {
     handlersRef.current = {
-      onSelection: (next) => setSelection(next),
+      onSelection: (next) => {
+        cursorRef.current = next !== null && typeof next === 'object' ? (next.cursor ?? null) : null
+        setSelection(next)
+      },
       onSelectionAnchor: handleSelectionAnchor,
       onContextMenu: handleContextMenu,
       onChange: handleEditorChange,
+      onScroll: (top) => {
+        scrollRef.current = Number.isFinite(top) ? top : 0
+      },
       onSave: () => {
         void saveFile()
       },
@@ -1069,9 +1300,10 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   const docKey = doc === null ? null : `${doc.root}::${doc.path}`
 
   /**
-   * Create the editor when another module is opened. Text updates of the SAME
-   * module (save, re-read after an agent edit) replace the state of this view
-   * instead of rebuilding it, so the cursor is not lost on Ctrl+S.
+   * Create the editor when another module is opened (or when a remembered view
+   * brings one back). Text updates of the SAME module (save, re-read after an
+   * agent edit) replace the state of this view instead of rebuilding it, so the
+   * cursor is not lost on Ctrl+S.
    */
   useEffect(() => {
     if (editorHost.current === null) return undefined
@@ -1084,8 +1316,18 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       ...handlersRef.current,
     })
     editorView.current = view
-    const initial = selection?.startLine ?? 1
-    selectLines(view, initial, initial)
+    const pending = pendingPosition.current
+    if (pending !== null && pending.docKey === docKey) {
+      // A restored module: the caret and the scroll offset come from the view
+      // the user left, and the editor is not focused — the chat keeps focus.
+      pendingPosition.current = null
+      scrollRef.current = Number.isFinite(pending.scrollTop) ? pending.scrollTop : 0
+      restoreEditorPosition(view, pending)
+    } else {
+      scrollRef.current = 0
+      const initial = selection?.startLine ?? 1
+      selectLines(view, initial, initial)
+    }
     return () => {
       view.destroy()
       if (editorView.current === view) editorView.current = null
@@ -1138,6 +1380,9 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   /** Poll the open module's mtime so an agent edit does not go unnoticed. */
   useEffect(() => {
     if (!visible || activePath === null || baseline === null) return undefined
+    // Roots of the previous session are still in state for a moment after a
+    // switch; polling them would read the wrong file (or be refused).
+    if (rootsSession.current !== sessionId) return undefined
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void apiGet('/stat', { sessionId, root: roots[activeRoot]?.path, path: activePath })

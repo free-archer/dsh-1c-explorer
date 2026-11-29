@@ -1,6 +1,6 @@
 {
   "name": "dsh-1c-explorer",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "private": true,
   "description": "DSH plugin: 1C (BSL) code explorer — syntax highlighting, method outline, codebase search and guarded agent edits bound to a selection",
   "repository": {
