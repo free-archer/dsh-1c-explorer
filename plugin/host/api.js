@@ -16,6 +16,7 @@
  *   GET    /outline             methods and regions of one module
  *   GET    /search              codebase-wide literal/regexp search
  *   GET    /objects             codebase-wide 1C object search by name/synonym
+ *   GET    /definition          where one dotted 1C call is declared
  *   GET    /git/status          changed files of one codebase root
  *   GET    /git/diff            HEAD version and working copy of one file
  *   GET    /config              plugin configuration
@@ -31,6 +32,7 @@ import { statSync, writeFileSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { normalizeConfig, saveConfig } from './config.js'
 import {
+  findDefinition,
   findMethods,
   numberedSlice,
   readDocument,
@@ -380,6 +382,16 @@ export function createHandler(deps) {
         const limit = Math.min(300, Math.max(1, Number(url.searchParams.get('limit') ?? 100)))
         const result = searchObjects(rootsOf(sessionId), { query, limit })
         sendJson(res, 200, { ok: true, ...result })
+        return
+      }
+      if (req.method === 'GET' && route === '/definition') {
+        // Ctrl+click on a call: the browser knows what was clicked, only the host
+        // can say which file declares it. The answer is a position or a reason,
+        // never a guess — an unresolved `Запрос.Выполнить` is not an error.
+        const chain = (url.searchParams.get('chain') ?? '').trim()
+        if (chain === '') throw new PathPolicyError('CHAIN_REQUIRED', 'не указан вызов для поиска определения')
+        const answer = findDefinition(scopedRoots(sessionId, url.searchParams.get('root')), chain)
+        sendJson(res, 200, { ok: true, chain, ...answer })
         return
       }
       if (route === '/config' && req.method === 'GET') {

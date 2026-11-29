@@ -12,12 +12,13 @@ import test from 'node:test'
  * without `node_modules` SKIPS this suite instead of failing it.
  */
 let currentSelection
+let placeCaret
 let restoreEditorPosition
 let EditorState
 let skipReason = null
 try {
   ;({ EditorState } = await import('@codemirror/state'))
-  ;({ currentSelection, restoreEditorPosition } = await import('../plugin/client/editor.js'))
+  ;({ currentSelection, placeCaret, restoreEditorPosition } = await import('../plugin/client/editor.js'))
 } catch (error) {
   skipReason = `нужны devDependencies (npm install): ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`
 }
@@ -76,4 +77,20 @@ test('a position outside the document is clamped instead of throwing', opts, () 
   // No cursor at all means the top of the file, not the end of the old one.
   restoreEditorPosition(view, {})
   assert.deepEqual(currentSelection(view).cursor, { line: 1, ch: 0 })
+})
+
+test('placeCaret lands on the definition line without selecting it', opts, () => {
+  const view = viewFor('Первая\nВторая\nТретья')
+  view.focus = () => {}
+  // "Go to definition" puts the caret on the signature line: selecting it would
+  // look like a deliberate fragment choice for the agent target.
+  placeCaret(view, 2, 3)
+  const selection = currentSelection(view)
+  assert.deepEqual(selection.cursor, { line: 2, ch: 3 })
+  assert.equal(selection.empty, true)
+  assert.equal(selection.startLine, 2)
+  assert.equal(selection.endLine, 2)
+  // A line or column past the end of the module is clamped, not thrown.
+  placeCaret(view, 99, 99)
+  assert.equal(currentSelection(view).cursor.line, 3)
 })

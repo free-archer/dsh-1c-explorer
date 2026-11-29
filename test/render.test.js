@@ -349,6 +349,29 @@ test('a refused root is explained in words, not by the host code', renderOpts, (
   assert.equal(tab.describeGitFailure('plain'), 'plain')
 })
 
+test('a call with no definition is explained in words', renderOpts, () => {
+  // Platform code has no method in the dump: the module is right, the name is not
+  // there, and the notice must say exactly that instead of showing a reason code.
+  const callee = { kind: 'module', module: 'ОбщегоНазначения', name: 'НетТакого' }
+  assert.match(
+    tab.describeDefinitionMiss(callee, { reason: 'method-not-found', module: 'ОбщегоНазначения' }),
+    /В модуле ОбщегоНазначения нет метода НетТакого/,
+  )
+  assert.match(
+    tab.describeDefinitionMiss(callee, { reason: 'module-not-found', module: 'Запрос' }),
+    /Модуль Запрос не входит в кодовую базу/,
+  )
+  assert.equal(
+    tab.describeDefinitionMiss(callee, { reason: 'not-a-call', chain: 'А.Б.В.Г' }),
+    'Определение не найдено: НетТакого',
+  )
+  // A chain the client could not parse is reported as clicked, not as a code.
+  assert.equal(
+    tab.describeDefinitionMiss(null, { reason: 'not-a-call', chain: 'А.Б.В.Г' }),
+    'Определение не найдено: А.Б.В.Г',
+  )
+})
+
 test('the methods-column share stays inside its bounds', renderOpts, () => {
   // The divider of the narrow panel may not collapse either side: the code keeps
   // room to be read, the methods list keeps room for a name.

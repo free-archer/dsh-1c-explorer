@@ -17,7 +17,14 @@ function fixture() {
     '\ufeffПроцедура Тест()\r\n\tСообщить("привет");\r\nКонецПроцедуры\r\n',
     'utf8',
   )
-  writeFileSync(join(root, 'Catalogs', 'Товары', 'ManagerModule.bsl'), '// менеджер\r\n', 'utf8')
+  writeFileSync(join(root, 'Catalogs', 'Товары', 'ManagerModule.bsl'), '// менеджер\r\nПроцедура НайтиТовар(Код)\r\nКонецПроцедуры\r\n', 'utf8')
+  // A common module in the EDT layout, so the definition route has both shapes.
+  mkdirSync(join(root, 'CommonModules', 'Общий'), { recursive: true })
+  writeFileSync(
+    join(root, 'CommonModules', 'Общий', 'Module.bsl'),
+    'Процедура Помочь() Экспорт\r\nКонецПроцедуры\r\n',
+    'utf8',
+  )
   writeFileSync(
     join(root, 'Catalogs', 'Товары', 'Товары.mdo'),
     '<Catalog><name>Товары</name><synonym><key>ru</key><value>Товары</value></synonym></Catalog>',
@@ -220,6 +227,40 @@ test('objects route answers with 1C objects and their modules', async () => {
     assert.equal(body.objects[0].type, 'Справочник')
     assert.equal(body.objects[0].name, 'Товары')
     assert.deepEqual(body.objects[0].modules, ['Catalogs/Товары/ManagerModule.bsl'])
+  } finally {
+    close()
+  }
+})
+
+test('the definition route finds the module that declares a call', async () => {
+  const { base, close } = await serve([fixture()])
+  try {
+    // A manager-module method of a catalog, as a Ctrl+click sends it.
+    const manager = await (await fetch(`${base}/definition?chain=${encodeURIComponent('Справочники.Товары.НайтиТовар')}`)).json()
+    assert.equal(manager.ok, true)
+    assert.equal(manager.found, true)
+    assert.equal(manager.kind, 'object')
+    assert.equal(manager.path, 'Catalogs/Товары/ManagerModule.bsl')
+    assert.equal(manager.line, 2)
+    assert.equal(manager.method, 'НайтиТовар')
+
+    const common = await (await fetch(`${base}/definition?chain=${encodeURIComponent('Общий.Помочь')}`)).json()
+    assert.equal(common.found, true)
+    assert.equal(common.kind, 'common')
+    assert.equal(common.path, 'CommonModules/Общий/Module.bsl')
+    assert.equal(common.line, 1)
+
+    // A miss is an answer with a reason, not an HTTP error: platform calls have
+    // no definition in a configuration dump and must not look like a failure.
+    const miss = await (await fetch(`${base}/definition?chain=${encodeURIComponent('Справочники.Нет.Нет')}`)).json()
+    assert.equal(miss.ok, true)
+    assert.equal(miss.found, false)
+    assert.equal(miss.reason, 'module-not-found')
+    assert.equal(miss.module, 'Справочники.Нет')
+
+    const empty = await fetch(`${base}/definition`)
+    assert.equal(empty.status, 400)
+    assert.equal((await empty.json()).code, 'CHAIN_REQUIRED')
   } finally {
     close()
   }

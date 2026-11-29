@@ -43,7 +43,8 @@ import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
 import { tags } from '@lezer/highlight'
 
 import { lexLine } from '../shared/bsl-lexer.js'
-import { foldRangeFor, parseOutline } from '../shared/bsl-outline.js'
+import { chainAt, parseCallee } from '../shared/bsl-navigation.js'
+import { findMethod, foldRangeFor, parseOutline } from '../shared/bsl-outline.js'
 
 /** Keywords that open/close a routine get the "control" colour. */
 const ROUTINE_KEYWORDS = /^(процедура|функция|конецпроцедуры|конецфункции|procedure|function|endprocedure|endfunction)$/iu
@@ -174,6 +175,15 @@ const theme = EditorView.theme({
     backgroundColor: 'color-mix(in srgb, var(--dsw-alias-brand-primary) 28%, transparent)',
   },
   '.cm-selectionMatch': { backgroundColor: 'color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent)' },
+  // A symbol the navigation gesture can follow. Underlined while the modifier is
+  // held, i.e. exactly when the click would go somewhere — the affordance every
+  // code editor shows and the reason the gesture is discoverable at all.
+  '.bslx-def-link': {
+    textDecoration: 'underline',
+    textUnderlineOffset: '2px',
+    textDecorationColor: 'color-mix(in srgb, var(--dsw-alias-brand-primary) 70%, transparent)',
+    cursor: 'pointer',
+  },
 })
 
 /**
@@ -296,6 +306,105 @@ export function applyDiffMarks(view, marks) {
   view.dispatch({ effects: setDiffMarks.of(marks) })
 }
 
+/**
+ * macOS uses Ctrl+click for the secondary click, so the "follow the symbol"
+ * gesture there is Cmd+click; elsewhere both modifiers are accepted.
+ */
+const MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform ?? navigator.userAgent ?? '')
+
+/** Whether an event carries the modifier that follows a symbol. */
+function navigatesWith(event) {
+  if (event.metaKey === true) return true
+  return event.ctrlKey === true && !MAC
+}
+
+/** Chain range currently underlined per view: avoids a dispatch on every mouse move. */
+const hoveredChains = new WeakMap()
+
+/** Effect carrying the chain under the modifier-held pointer (or null). */
+const setHoveredChain = StateEffect.define()
+
+/** The underlined chain — what a Ctrl+click would follow from here. */
+const hoveredChainField = StateField.define({
+  create: () => Decoration.none,
+  update(value, transaction) {
+    if (transaction.docChanged) return value.map(transaction.changes)
+    for (const effect of transaction.effects) {
+      if (!effect.is(setHoveredChain)) continue
+      const range = effect.value
+      return range === null
+        ? Decoration.none
+        : Decoration.set([Decoration.mark({ class: 'bslx-def-link' }).range(range.from, range.to)])
+    }
+    return value
+  },
+  provide: (field) => EditorView.decorations.from(field),
+})
+
+/**
+ * Dotted chain at one document position, with document offsets.
+ *
+ * Only the line under the pointer is read: a chain never crosses a line break, and
+ * a mouse move must not copy the whole module to find out.
+ *
+ * @param {import('@codemirror/state').EditorState} state - editor state.
+ * @param {number} position - document offset.
+ * @returns {{ chain: string, from: number, to: number } | null} the chain, or null.
+ */
+function chainAtPosition(state, position) {
+  const line = state.doc.lineAt(position)
+  const chain = chainAt(line.text, position - line.from)
+  if (chain === null) return null
+  return { chain: chain.text, from: line.from + chain.start, to: line.from + chain.end }
+}
+
+/**
+ * The chain a click would really follow.
+ *
+ * A plain name counts only when the open module declares it, so keywords and local
+ * variables are not underlined — the affordance predicts the jump instead of
+ * inviting a click that answers "not found".
+ *
+ * @param {EditorView} view - editor view.
+ * @param {number} position - document offset.
+ */
+function navigableAt(view, position) {
+  const hit = chainAtPosition(view.state, position)
+  if (hit === null) return null
+  const callee = parseCallee(hit.chain)
+  if (callee === null) return null
+  if (callee.kind === 'local' && findMethod(outlineOf(view.state), callee.name) === undefined) return null
+  return hit
+}
+
+/**
+ * Publish (or drop) the underlined chain, skipping the dispatch when nothing moved.
+ * @param {EditorView} view - editor view.
+ * @param {{ from: number, to: number } | null} range - chain to underline.
+ */
+function setHover(view, range) {
+  const previous = hoveredChains.get(view) ?? null
+  if (previous === null && range === null) return
+  if (previous !== null && range !== null && previous.from === range.from && previous.to === range.to) return
+  if (range === null) hoveredChains.delete(view)
+  else hoveredChains.set(view, range)
+  view.dispatch({ effects: setHoveredChain.of(range) })
+}
+
+/**
+ * Ask the tab to follow the chain at one position.
+ * @param {EditorView} view - editor view.
+ * @param {number} position - document offset.
+ * @param {object} handlers - editor callbacks.
+ */
+function followAt(view, position, handlers) {
+  const hit = chainAtPosition(view.state, position)
+  if (hit === null) return false
+  const line = view.state.doc.lineAt(position)
+  handlers.onGoToDefinition?.({ chain: hit.chain, line: line.number, ch: position - line.from })
+  return true
+}
+
 /** Fresh editor state for one document. */
 function stateFor(handlers, text) {
   return EditorState.create({
@@ -303,6 +412,7 @@ function stateFor(handlers, text) {
     extensions: [
       diffMarksField,
       diffGutter,
+      hoveredChainField,
       lineNumbers(),
       history(),
       drawSelection(),
@@ -329,6 +439,12 @@ function stateFor(handlers, text) {
             return true
           },
         },
+        // F12 is "go to definition" everywhere; the primary gesture is Ctrl+click.
+        {
+          key: 'F12',
+          preventDefault: true,
+          run: (view) => followAt(view, view.state.selection.main.head, handlers),
+        },
         ...defaultKeymap,
         ...historyKeymap,
         ...searchKeymap,
@@ -341,7 +457,50 @@ function stateFor(handlers, text) {
         emitSelectionAnchor(update.view, handlers.onSelectionAnchor)
       }),
       EditorView.domEventHandlers({
+        // Ctrl/Cmd+click follows the symbol under the pointer. The caret must not
+        // move to the click point: this click is navigation, not an edit.
+        mousedown: (event, view) => {
+          if (event.button !== 0) return false
+          if (!navigatesWith(event)) {
+            setHover(view, null)
+            return false
+          }
+          const position = view.posAtCoords({ x: event.clientX, y: event.clientY })
+          if (position === null || navigableAt(view, position) === null) return false
+          event.preventDefault()
+          setHover(view, null)
+          return followAt(view, position, handlers)
+        },
+        // Holding the modifier underlines what the click would follow.
+        mousemove: (event, view) => {
+          if (!navigatesWith(event)) {
+            setHover(view, null)
+            return false
+          }
+          const position = view.posAtCoords({ x: event.clientX, y: event.clientY })
+          setHover(view, position === null ? null : navigableAt(view, position))
+          return false
+        },
+        mouseleave: (event, view) => {
+          setHover(view, null)
+          return false
+        },
+        // Releasing the modifier clears the underline even while the mouse is
+        // still: a lingering link would promise a jump that no longer happens.
+        keyup: (event, view) => {
+          if (event.key === 'Control' || event.key === 'Meta') setHover(view, null)
+          return false
+        },
         contextmenu: (event, view) => {
+          // On macOS Ctrl+click IS the secondary click, so a menu on top of the
+          // navigation gesture would be both surprising and in the way.
+          if (navigatesWith(event)) {
+            const position = view.posAtCoords({ x: event.clientX, y: event.clientY })
+            if (position !== null && navigableAt(view, position) !== null) {
+              event.preventDefault()
+              return true
+            }
+          }
           // A right-click on a live selection belongs to the explorer (ask the agent
           // about this fragment); elsewhere the browser menu is left alone.
           if (view.state.selection.main.empty) return false
@@ -404,14 +563,33 @@ export function currentSelection(view) {
  * @param {(selection: { startLine: number, endLine: number, empty: boolean, from: number, to: number }) => void} [options.onSelection] - selection callback.
  * @param {(anchor: { left: number, top: number, bottom: number } | null) => void} [options.onSelectionAnchor] - selection position callback (viewport coordinates).
  * @param {(at: { x: number, y: number }) => void} [options.onContextMenu] - right-click on a live selection.
+ * @param {(hit: { chain: string, line: number, ch: number }) => void} [options.onGoToDefinition] - Ctrl/Cmd+click or F12 on a callable symbol.
  * @param {(text: string) => void} [options.onChange] - the user typed: current text, `\n`-separated.
  * @param {(scrollTop: number) => void} [options.onScroll] - the editor scrolled to this offset.
  * @param {() => void} [options.onSave] - Ctrl/Cmd+S inside the editor.
  * @returns {EditorView} the view.
  */
-export function createEditor({ parent, text, onSelection, onSelectionAnchor, onContextMenu, onChange, onScroll, onSave }) {
+export function createEditor({
+  parent,
+  text,
+  onSelection,
+  onSelectionAnchor,
+  onContextMenu,
+  onGoToDefinition,
+  onChange,
+  onScroll,
+  onSave,
+}) {
   const view = new EditorView({
-    state: stateFor({ onSelection, onSelectionAnchor, onContextMenu, onChange, onScroll, onSave }, text),
+    state: stateFor({
+      onSelection,
+      onSelectionAnchor,
+      onContextMenu,
+      onGoToDefinition,
+      onChange,
+      onScroll,
+      onSave,
+    }, text),
     parent,
   })
   // Scrolling moves the selection without dispatching an update, so the floating
@@ -438,6 +616,42 @@ export function createEditor({ parent, text, onSelection, onSelectionAnchor, onC
 export function resetEditorText(view, handlers, text) {
   view.setState(stateFor(handlers, text))
   view.scrollDOM.scrollTop = 0
+}
+
+/**
+ * Parsed outline of the text currently in the editor.
+ *
+ * Navigation must use the LIVE buffer: after a few keystrokes the outline the host
+ * returned when the file was opened no longer describes the lines on screen.
+ *
+ * @param {EditorView} view - editor view.
+ * @returns {{ methods: Array<object>, regions: Array<object>, totalLines: number }} the outline.
+ */
+export function editorOutline(view) {
+  return outlineOf(view.state)
+}
+
+/**
+ * Put the caret at one line and column and reveal it.
+ *
+ * The "go to definition" landing point: unlike {@link selectLines} it does not
+ * select the line, so the jump does not look like a deliberate fragment choice.
+ *
+ * @param {EditorView} view - editor view.
+ * @param {number} lineNumber - 1-based line.
+ * @param {number} [ch] - 0-based column.
+ */
+export function placeCaret(view, lineNumber, ch = 0) {
+  const doc = view.state.doc
+  const bounded = Math.max(1, Math.min(Number.isFinite(lineNumber) ? lineNumber : 1, doc.lines))
+  const line = doc.line(bounded)
+  const offset = Math.max(0, Math.min(Number.isFinite(ch) ? ch : 0, line.length))
+  const position = line.from + offset
+  view.dispatch({
+    selection: { anchor: position },
+    effects: EditorView.scrollIntoView(position, { y: 'center' }),
+  })
+  view.focus()
 }
 
 /**

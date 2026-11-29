@@ -17,7 +17,8 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
-import { parseOutline, sliceLines } from '../shared/bsl-outline.js'
+import { findMethod, parseOutline, sliceLines } from '../shared/bsl-outline.js'
+import { parseCallee } from '../shared/bsl-navigation.js'
 import { PathPolicyError, isInside, normalizeRoot, resolveUnderRoot } from './paths.js'
 
 /** Files above this size are refused as documents (range reads still work via tools). */
@@ -377,13 +378,12 @@ function objectMetadata(file) {
 }
 
 /**
- * Module files below one object directory, ordered by how likely the user wants
- * them: the object module first, then the manager module, then everything else.
+ * Source files below one object directory, bounded by the walk budget.
  * @param {string} root - codebase root the paths are relative to.
  * @param {string} relative - object directory relative to the root.
- * @returns {string[]} relative module paths.
+ * @returns {string[]} relative module paths, in discovery order.
  */
-function objectModules(root, relative) {
+function moduleFilesUnder(root, relative) {
   const found = []
   let budget = OBJECT_WALK_MAX
   const walk = (dirRelative) => {
@@ -391,7 +391,10 @@ function objectModules(root, relative) {
     budget -= 1
     let entries
     try {
-      entries = readdirSync(join(root, dirRelative), { withFileTypes: true })
+      // The object directory came from a listing, but the root still has to own
+      // every path we touch: `resolveUnderRoot` is the access boundary, not an
+      // afterthought for the routes.
+      entries = readdirSync(resolveUnderRoot(root, dirRelative), { withFileTypes: true })
     } catch {
       return
     }
@@ -407,14 +410,135 @@ function objectModules(root, relative) {
     }
   }
   walk(relative)
+  return found
+}
+
+/**
+ * Order module files by a preferred name list: an index in `order` wins, files
+ * not listed keep their relative order at the end.
+ * @param {string[]} files - relative module paths.
+ * @param {string[]} order - lower-case file names, most wanted first.
+ * @returns {string[]} a new, ordered array.
+ */
+function rankModuleFiles(files, order) {
   const rank = (path) => {
     const base = path.slice(path.lastIndexOf('/') + 1).toLowerCase()
-    if (base === 'objectmodule.bsl') return 0
-    if (base === 'managermodule.bsl') return 1
-    if (base === 'module.bsl') return 2
-    return 3
+    const index = order.indexOf(base)
+    return index < 0 ? order.length : index
   }
-  return found.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, 'ru'))
+  return [...files].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, 'ru'))
+}
+
+/**
+ * Module files below one object directory, ordered by how likely the user wants
+ * them: the object module first, then the manager module, then everything else.
+ * @param {string} root - codebase root the paths are relative to.
+ * @param {string} relative - object directory relative to the root.
+ * @returns {string[]} relative module paths.
+ */
+function objectModules(root, relative) {
+  return rankModuleFiles(moduleFilesUnder(root, relative), ['objectmodule.bsl', 'managermodule.bsl', 'module.bsl'])
+}
+
+/**
+ * One collection directory entry matching a 1C name, case-insensitively: 1C
+ * identifiers have no case, while the directory on disk may use any.
+ * @param {string} root - codebase root.
+ * @param {string} collection - dump directory of the collection (`Catalogs`, …).
+ * @param {string} name - object name as written in code.
+ * @returns {string | null} object directory relative to the root, or null.
+ */
+function findObjectDirectory(root, collection, name) {
+  let entries
+  try {
+    entries = readdirSync(resolveUnderRoot(root, collection), { withFileTypes: true })
+  } catch {
+    return null
+  }
+  const wanted = name.toLowerCase()
+  const match = entries.find((entry) => entry.isDirectory() && entry.name.toLowerCase() === wanted)
+  return match === undefined ? null : `${collection}/${match.name}`
+}
+
+/** Module files to try for a call through a collection: the manager module owns it. */
+const MANAGER_MODULE_ORDER = ['managermodule.bsl', 'objectmodule.bsl', 'module.bsl']
+/** A common module file is called `Module.bsl` in both EDT and Designer dumps. */
+const COMMON_MODULE_ORDER = ['module.bsl']
+
+/**
+ * Where a dotted 1C chain is declared.
+ *
+ * `ОбщийМодуль.Метод` resolves to the common module file, and
+ * `Справочники.Объект.Метод` to the object's manager module (object module as a
+ * fallback) — the two places a configuration dump actually keeps such a method.
+ * A bare name is answered by the client from the live editor text, so it is not a
+ * codebase lookup at all.
+ *
+ * The search is a directory listing plus one bounded module read per candidate:
+ * no index, in keeping with D8, and a click never rescans the code base.
+ *
+ * @param {readonly string[]} roots - allowed roots, in priority order.
+ * @param {string} chain - dotted chain as written in the code.
+ * @returns {{ found: true, kind: 'common' | 'object', module: string, root: string, path: string,
+ *   line: number, startLine: number, endLine: number, method: string }
+ *   | { found: false, reason: 'not-a-call' | 'local' | 'module-not-found' | 'method-not-found',
+ *       module?: string, root?: string, path?: string }} the definition, or why there is none.
+ */
+export function findDefinition(roots, chain) {
+  const callee = parseCallee(chain)
+  if (callee === null) return { found: false, reason: 'not-a-call' }
+  if (callee.kind === 'local') return { found: false, reason: 'local' }
+  const target = callee.kind === 'module'
+    ? {
+      kind: 'common',
+      directory: 'CommonModules',
+      object: callee.module,
+      label: callee.module,
+      order: COMMON_MODULE_ORDER,
+    }
+    : {
+      kind: 'object',
+      directory: callee.collection,
+      object: callee.object,
+      label: `${callee.collectionName}.${callee.object}`,
+      order: MANAGER_MODULE_ORDER,
+    }
+  /** The module exists but the method it was asked for does not. */
+  let missing = null
+  for (const root of roots) {
+    const objectDir = findObjectDirectory(root, target.directory, target.object)
+    if (objectDir === null) continue
+    const modules = rankModuleFiles(moduleFilesUnder(root, objectDir), target.order)
+    if (modules.length === 0) continue
+    for (const relative of modules) {
+      let document
+      try {
+        document = readDocument(resolveFile([root], relative))
+      } catch {
+        continue
+      }
+      const method = findMethod(document.outline, callee.name)
+      if (method === undefined) continue
+      return {
+        found: true,
+        kind: target.kind,
+        module: target.label,
+        root,
+        path: document.path,
+        line: method.signatureLine,
+        startLine: method.startLine,
+        endLine: method.endLine,
+        method: method.name,
+      }
+    }
+    // Remember a module that exists but lacks the method: the client can say
+    // "нет метода" instead of the far more worrying "нет модуля".
+    missing ??= { root, path: modules[0] }
+  }
+  if (missing !== null) {
+    return { found: false, reason: 'method-not-found', module: target.label, root: missing.root, path: missing.path }
+  }
+  return { found: false, reason: 'module-not-found', module: target.label }
 }
 
 /**

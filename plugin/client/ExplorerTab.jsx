@@ -26,6 +26,12 @@
  * workspace finds that view again, so the file does not close and the caret stays
  * where it was; the snapshot lives in memory only and never on disk.
  *
+ * Navigation: Ctrl/Cmd+click (or F12) on a call follows it. A method of the open
+ * module is answered from the live buffer, a dotted call (`ОбщийМодуль.Метод`,
+ * `Справочники.Объект.Метод`) through `GET /api/definition`, which finds the
+ * declaring module in the code base. `Alt+←`/`Alt+→` walk that jump history
+ * (`./navigation-history.js`).
+ *
  * @module dsh-1c-explorer/client/ExplorerTab
  */
 
@@ -33,8 +39,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { ENFORCEMENT, buildTarget, renderPromptMessage } from '../shared/bsl-context.js'
 import { diffLines, lineDiff, lineMarks } from '../shared/bsl-diff.js'
+import { parseCallee } from '../shared/bsl-navigation.js'
+import { findMethod } from '../shared/bsl-outline.js'
 import { apiDelete, apiGet, apiPost } from './api.js'
-import { applyDiffMarks, createEditor, resetEditorText, restoreEditorPosition, selectLines } from './editor.js'
+import {
+  applyDiffMarks,
+  createEditor,
+  editorOutline,
+  placeCaret,
+  resetEditorText,
+  restoreEditorPosition,
+  selectLines,
+} from './editor.js'
+import { createHistory } from './navigation-history.js'
 import {
   ChangesPane,
   DiffPanel,
@@ -86,6 +103,29 @@ export function describeGitFailure(cause) {
     return 'Корень кодовой базы этой сессии изменился. Нажмите ⟳, чтобы перечитать список, или откройте модуль заново.'
   }
   return cause instanceof Error ? cause.message : String(cause)
+}
+
+/**
+ * Explain, in words, why a clicked call has no definition.
+ *
+ * The most useful distinction is "the module is right, the method is not in it":
+ * that is the normal answer for platform code (`Справочники.Товары.НайтиПоРеквизиту`),
+ * and it must not read like a broken plugin.
+ *
+ * @param {{ name?: string } | null} callee - parsed chain.
+ * @param {object | null} answer - `/definition` body.
+ * @returns {string} one sentence for the notice line.
+ */
+export function describeDefinitionMiss(callee, answer) {
+  const module = typeof answer?.module === 'string' ? answer.module : null
+  const name = callee?.name ?? answer?.chain ?? ''
+  if (answer?.reason === 'method-not-found' && module !== null) {
+    return `В модуле ${module} нет метода ${name}`
+  }
+  if (answer?.reason === 'module-not-found' && module !== null) {
+    return `Модуль ${module} не входит в кодовую базу`
+  }
+  return `Определение не найдено: ${name}`
 }
 
 /**
@@ -599,6 +639,8 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   const cursorRef = useRef(null)
   /** Editor scroll offset from the last scroll event. */
   const scrollRef = useRef(0)
+  /** Where definition jumps started, for Alt+←/Alt+→ (in memory, per panel). */
+  const navHistory = useRef(createHistory())
   /** Unsaved editor text, kept only while it differs from the disk version. */
   const liveTextRef = useRef(null)
   /** Caret and offset for the module whose state is about to arrive. */
@@ -661,6 +703,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     cursorRef.current = null
     liveTextRef.current = null
     pendingPosition.current = null
+    navHistory.current.clear()
   }, [])
 
   /**
@@ -853,6 +896,8 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       setError(null)
       setDiffView(null)
       setGitState({ loading: false, error: null, data: null })
+      // Jumps pointed at paths of the root being left: keep none of them.
+      navHistory.current.clear()
       void apiGet('/tree', { sessionId, root: roots[index]?.path, path: '' })
         .then((body) => setListings(new Map([[treeKey(index, ''), body.entries.slice(0, TREE_PAGE)]])))
         .catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)))
@@ -1026,7 +1071,11 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   /** Open a module: read it, keep the outline the host parsed. */
   const openFile = useCallback(
     async (path, focusLine = null) => {
-      if (doc !== null && activePath === path) return
+      // The same relative path in another root is another module: only a document
+      // that really belongs to the active root is already open. Without this,
+      // a jump after a root switch would silently stay in the old file.
+      const activeRootPath = roots[activeRoot]?.path
+      if (doc !== null && activePath === path && (activeRootPath === undefined || doc.root === activeRootPath)) return
       if (dirty && !confirmDiscard()) return
       setError(null)
       setNotice(null)
@@ -1140,6 +1189,121 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     },
     [activePath, activeRoot, baseline, dirty, loadGitBase, roots, sessionId],
   )
+
+  /**
+   * Where the caret is now, for the jump history.
+   * @returns {{ root: string, path: string, line: number, ch: number } | null} the position, or null without a module.
+   */
+  const currentPosition = useCallback(() => {
+    if (doc === null) return null
+    const view = editorView.current
+    if (view === null) {
+      return { root: doc.root, path: doc.path, line: Math.max(1, selection?.startLine ?? 1), ch: 0 }
+    }
+    const head = view.state.selection.main.head
+    const line = view.state.doc.lineAt(head)
+    return { root: doc.root, path: doc.path, line: line.number, ch: head - line.from }
+  }, [doc, selection])
+
+  /**
+   * Show one remembered position: the same module only moves the caret, another
+   * module is opened the normal way (with its unsaved-changes confirmation).
+   * @param {{ root: string, path: string, line: number, ch?: number }} position - where to go.
+   */
+  const openPosition = useCallback(
+    async (position) => {
+      const view = editorView.current
+      if (doc !== null && view !== null && position.path === doc.path && position.root === doc.root) {
+        placeCaret(view, position.line, position.ch ?? 0)
+        return
+      }
+      await openFile(position.path, position.line)
+    },
+    [doc, openFile],
+  )
+
+  /**
+   * Follow a clicked call to its definition.
+   *
+   * A method of the open module is answered from the live buffer — while the user
+   * types, the editor is the only honest source of line numbers. A dotted call is
+   * a code base question, so the host names the module and the line; `ЭтотОбъект`
+   * stays local. The click never moves the caret on failure: it reports where the
+   * definition is, or why it is not in this dump.
+   *
+   * @param {{ chain: string, line: number, ch: number } | null} hit - what the editor saw under the pointer.
+   */
+  const goToDefinition = useCallback(
+    async (hit) => {
+      if (hit === null || typeof hit.chain !== 'string') return
+      const callee = parseCallee(hit.chain)
+      if (callee === null) {
+        setNotice(`Переход невозможен: «${hit.chain}»`)
+        return
+      }
+      const view = editorView.current
+      const origin = currentPosition()
+      if (callee.kind === 'local') {
+        const method = view === null ? undefined : findMethod(editorOutline(view), callee.name)
+        if (method === undefined || view === null) {
+          setNotice(`Определение не найдено: ${callee.name}`)
+          return
+        }
+        navHistory.current.push(origin)
+        const line = method.signatureLine ?? method.startLine
+        placeCaret(view, line, 0)
+        setNotice(`Переход: ${method.name} · L${line}`)
+        return
+      }
+      setError(null)
+      try {
+        const answer = await apiGet('/definition', {
+          sessionId,
+          root: roots[activeRoot]?.path,
+          chain: hit.chain,
+        })
+        if (answer.found !== true) {
+          setNotice(describeDefinitionMiss(callee, answer))
+          return
+        }
+        navHistory.current.push(origin)
+        if (view !== null && doc !== null && answer.root === doc.root && answer.path === doc.path) {
+          // The open module can be ahead of the copy on disk: take the line from
+          // the live outline instead of the file the host just read.
+          const method = findMethod(editorOutline(view), callee.name)
+          const line = method === undefined ? answer.line : (method.signatureLine ?? method.startLine)
+          placeCaret(view, line, 0)
+          setNotice(`Переход: ${callee.name} · L${line}`)
+          return
+        }
+        await openFile(answer.path, answer.line)
+        setNotice(`Переход: ${answer.method ?? callee.name} → ${answer.path}`)
+      } catch (cause) {
+        setNotice(`Переход не удался: ${cause instanceof Error ? cause.message : String(cause)}`)
+      }
+    },
+    [activeRoot, currentPosition, doc, openFile, roots, sessionId],
+  )
+
+  /** Alt+← — back to where the last jump started. */
+  const goBack = useCallback(async () => {
+    const target = navHistory.current.back(currentPosition())
+    if (target === null) {
+      setNotice('Раньше переходов не было')
+      return
+    }
+    await openPosition(target)
+  }, [currentPosition, openPosition])
+
+  /** Alt+→ — forward again along the same jumps. */
+  const goForward = useCallback(async () => {
+    const target = navHistory.current.forward(currentPosition())
+    if (target === null) {
+      setNotice('Дальше переходов нет')
+      return
+    }
+    await openPosition(target)
+  }, [currentPosition, openPosition])
 
   /**
    * Convert viewport coordinates into the editor wrap's coordinate space, keeping
@@ -1287,6 +1451,9 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       },
       onSelectionAnchor: handleSelectionAnchor,
       onContextMenu: handleContextMenu,
+      onGoToDefinition: (hit) => {
+        void goToDefinition(hit)
+      },
       onChange: handleEditorChange,
       onScroll: (top) => {
         scrollRef.current = Number.isFinite(top) ? top : 0
@@ -1295,7 +1462,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         void saveFile()
       },
     }
-  }, [handleContextMenu, handleEditorChange, handleSelectionAnchor, saveFile])
+  }, [goToDefinition, handleContextMenu, handleEditorChange, handleSelectionAnchor, saveFile])
 
   const docKey = doc === null ? null : `${doc.root}::${doc.path}`
 
@@ -1542,7 +1709,10 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     window.addEventListener('mouseup', stop)
   }, [])
 
-  /** Tab keyboard: Alt+↑/↓ walks methods, Escape closes the popovers. */
+  /**
+   * Tab keyboard: Alt+←/→ walks the definition jumps, Alt+↑/↓ walks methods,
+   * Escape closes the popovers.
+   */
   useEffect(() => {
     const onKeyDown = (event) => {
       const root = rootRef.current
@@ -1552,6 +1722,14 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         setMenu(null)
         setDiffView(null)
         setSettings((current) => (current.open ? { open: false, busy: false, error: null } : current))
+        return
+      }
+      // Alt+←/→ is the browser's own back/forward: claim it while the panel has
+      // focus, so a jump is undone instead of leaving the whole app.
+      if (event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        event.preventDefault()
+        if (event.key === 'ArrowLeft') void goBack()
+        else void goForward()
         return
       }
       if (!event.altKey || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
@@ -1566,7 +1744,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [doc, activeMethod, pickMethod])
+  }, [doc, activeMethod, goBack, goForward, pickMethod])
 
   /**
    * Deliver the composed message to the composer. Without one (a right-panel tab
