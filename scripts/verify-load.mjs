@@ -17,7 +17,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const failures = []
@@ -68,7 +68,8 @@ const mainRel = typeof pkg.main === 'string' ? pkg.main : '.'
 const mainPath = resolve(ROOT, mainRel)
 check('main существует', existsSync(mainPath), mainPath)
 if (existsSync(mainPath)) {
-  const host = await import(mainPath)
+  // A bare absolute path is not a valid ESM specifier on Windows (`c:` scheme).
+  const host = await import(pathToFileURL(mainPath).href)
   check('host экспортирует name', host.name === pkg.name, String(host.name))
   check('host объявляет inject', Array.isArray(host.inject) && host.inject.length > 0, (host.inject ?? []).join(', '))
   check('host экспортирует apply', typeof host.apply === 'function')

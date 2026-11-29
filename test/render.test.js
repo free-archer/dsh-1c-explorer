@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { pathToFileURL, fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 /**
@@ -33,7 +33,9 @@ const renderOpts = skipReason === null ? {} : { skip: skipReason }
  * failures a build cannot: a hook order mistake, a missing prop path, a component
  * that throws on its first render (when every fetch is still pending).
  */
-const ROOT = new URL('..', import.meta.url).pathname
+// `URL.pathname` keeps the leading slash on Windows (`/C:/repo/`), so joining it
+// produced `C:\C:\repo\.tmp-render` and the suite died before its first test.
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
 /**
  * Compiled artefacts land INSIDE the project on purpose: React stays external, so
  * the temp module must resolve the same `node_modules` copy the test renders with

@@ -15,10 +15,10 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
 import { parseOutline, sliceLines } from '../shared/bsl-outline.js'
-import { PathPolicyError, normalizeRoot, resolveUnderRoot } from './paths.js'
+import { PathPolicyError, isInside, normalizeRoot, resolveUnderRoot } from './paths.js'
 
 /** Files above this size are refused as documents (range reads still work via tools). */
 export const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
@@ -67,18 +67,26 @@ export function resolveFile(roots, path) {
   }
   const candidate = path.trim()
   const attempts = []
-  if (candidate.startsWith('/')) {
+  // `startsWith('/')` misses `C:\dump\src\Module.bsl` and `C:/dump/...`, which is
+  // how tools and the CLI spell an absolute path on Windows.
+  if (isAbsolute(candidate)) {
     for (const root of roots) {
       const normalized = normalizeRoot(root)
-      if (candidate === normalized || candidate.startsWith(`${normalized}/`)) {
-        attempts.push({ root: normalized, rel: candidate.slice(normalized.length).replace(/^\//, '') })
+      // Separator style and Windows letter case must not decide which root owns
+      // the path: both roots and the candidate can be spelled either way.
+      if (isInside(normalized, candidate)) {
+        const rel = candidate.slice(normalized.length).replace(/^[/\\]/, '').replace(/\\/g, '/')
+        attempts.push({ root: normalized, rel })
       }
     }
     if (attempts.length === 0) {
       throw new PathPolicyError('PATH_OUTSIDE_ROOTS', `файл вне разрешённых корней: ${candidate}`)
     }
   } else {
-    for (const root of roots) attempts.push({ root: normalizeRoot(root), rel: candidate })
+    // Keep the relative path POSIX-shaped even when the caller used `\`: it is
+    // echoed back to the browser and handed to git, both of which speak `/`.
+    const rel = candidate.replace(/\\/g, '/')
+    for (const root of roots) attempts.push({ root: normalizeRoot(root), rel })
   }
 
   for (const attempt of attempts) {

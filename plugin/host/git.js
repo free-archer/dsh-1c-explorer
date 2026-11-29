@@ -16,13 +16,10 @@
  */
 
 import { execFile } from 'node:child_process'
-import { readFileSync, statSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { relative } from 'node:path'
-import { promisify } from 'node:util'
 
 import { PathPolicyError, normalizeRoot, resolveUnderRoot } from './paths.js'
-
-const execFileAsync = promisify(execFile)
 
 /** Git commands are bounded: a huge repository must not hang the UI. */
 const GIT_TIMEOUT_MS = 15000
@@ -39,27 +36,57 @@ const NEGATIVE_CACHE_MS = 10000
 const repoCache = new Map()
 
 /**
- * Run one git command; returns null when git is missing or the command fails.
+ * The text of a child-process result, whichever shape the runtime hands over.
+ *
+ * Node's `execFile` calls back with a string, and its promisified form resolves
+ * `{ stdout }`. A host that replaces `child_process` may resolve the raw string
+ * instead — in the DSH host `promisify(execFile)` resolved the string itself, so
+ * destructuring `{ stdout }` produced `undefined` and `stdout.trim()` threw
+ * `Cannot read properties of undefined`: every repository answered 500 on
+ * `/git/status` while a non-repository looked fine.
+ * @param {unknown} value - callback result, promisified result or error field.
+ * @returns {string | null} the text, or null when there is none.
+ */
+export function outputText(value) {
+  if (typeof value === 'string') return value
+  if (Buffer.isBuffer(value)) return value.toString('utf8')
+  if (value !== null && typeof value === 'object' && typeof value.stdout === 'string') return value.stdout
+  return null
+}
+
+/**
+ * Run one git command; resolves null when git is missing or the command fails.
+ *
+ * Deliberately callback-based: `util.promisify(execFile)` is not portable across
+ * hosts that wrap `child_process` (see {@link outputText}), and a crash here used
+ * to turn "repository has changes" into a 500 instead of an empty list.
  * @param {string} cwd - working directory.
  * @param {string[]} args - arguments (no shell).
  * @returns {Promise<string | null>} stdout, or null on any failure.
  */
-async function git(cwd, args) {
-  try {
-    const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
-      timeout: GIT_TIMEOUT_MS,
-      maxBuffer: GIT_MAX_BUFFER,
-      encoding: 'utf8',
-      windowsHide: true,
-    })
-    return stdout
-  } catch (error) {
-    // A non-zero exit is a normal answer (no HEAD, path not in HEAD, not a repo).
-    if (error !== null && typeof error === 'object' && typeof error.stdout === 'string' && error.stdout !== '') {
-      return error.stdout
+function git(cwd, args) {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        'git',
+        ['-C', cwd, ...args],
+        { timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, encoding: 'utf8', windowsHide: true },
+        (error, stdout) => {
+          // No error: even an empty string is a legitimate answer (`git show` of an
+          // empty file). With an error an empty stdout means "nothing to show" — a
+          // missing path in HEAD must not look like an existing empty file.
+          if (error === null || error === undefined) {
+            resolve(outputText(stdout))
+            return
+          }
+          const fromError = outputText(error.stdout)
+          resolve(fromError !== null && fromError !== '' ? fromError : null)
+        },
+      )
+    } catch {
+      resolve(null)
     }
-    return null
-  }
+  })
 }
 
 /**
@@ -75,8 +102,8 @@ export async function repoRootOf(root) {
     return cached.repoRoot
   }
   const stdout = await git(base, ['rev-parse', '--show-toplevel'])
-  const repoRoot = stdout === null ? null : stdout.trim()
-  const resolved = repoRoot === null || repoRoot === '' ? null : normalizeRoot(repoRoot)
+  const repoRoot = typeof stdout === 'string' ? stdout.trim() : ''
+  const resolved = repoRoot === '' ? null : normalizeRoot(canonicalPath(repoRoot))
   repoCache.set(base, { repoRoot: resolved, at: now })
   return resolved
 }
@@ -87,13 +114,39 @@ export function clearGitCache() {
 }
 
 /**
+ * Canonical form of one path.
+ *
+ * Git prints the repository's canonical spelling (`C:/Users/local_x/Temp/...`),
+ * while a workspace root may be an 8.3 short path (`C:\Users\LOCAL_~1\Temp\...`)
+ * or differ in case. Comparing them literally mapped the root to `../../..`, so
+ * every changed file looked like it lived outside the codebase root and
+ * `gitFileDiff` asked for the wrong `HEAD` path. `realpath.native` removes the
+ * difference; a path that cannot be resolved is returned as is.
+ * @param {string} path - absolute path.
+ * @returns {string} canonical path.
+ */
+function canonicalPath(path) {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    return path
+  }
+}
+
+/**
  * POSIX path of `target` relative to `base`; `''` when they are the same.
  * @param {string} base - absolute base.
  * @param {string} target - absolute target.
  */
 function relativePosix(base, target) {
-  const rel = relative(base, target)
+  const rel = relative(canonicalPath(base), canonicalPath(target))
   return rel.split('\\').join('/')
+}
+
+/** Whether a repository path starts with one repository-relative prefix. */
+function startsWithPath(path, prefix) {
+  if (process.platform === 'win32') return path.toLowerCase().startsWith(prefix.toLowerCase())
+  return path.startsWith(prefix)
 }
 
 /**
@@ -120,7 +173,7 @@ export function repoRelative(repoRoot, root, relPath) {
 function rootRelative(repoRoot, root, repoPath) {
   const prefix = relativePosix(normalizeRoot(repoRoot), normalizeRoot(root))
   if (prefix === '') return repoPath
-  if (!repoPath.startsWith(`${prefix}/`)) return null
+  if (!startsWithPath(repoPath, `${prefix}/`)) return null
   return repoPath.slice(prefix.length + 1)
 }
 

@@ -14,7 +14,7 @@
  * Usage: node scripts/smoke.mjs [codebase-root]
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -42,7 +42,31 @@ const check = (label, condition, detail = '') => {
 }
 
 // 1. A real deep module.
-const sample = 'CommonModules/АвторизацияПользователейВызовСервера/Module.bsl'
+//
+// The historical sample comes from one particular dump; another 1C corpus simply
+// does not contain it, and smoke should still prove the reading path there. Pick
+// the largest common module when the sample is absent.
+const HISTORICAL_SAMPLE = 'CommonModules/АвторизацияПользователейВызовСервера/Module.bsl'
+const candidates = []
+for (const root of roots) {
+  const directory = join(root, 'CommonModules')
+  if (!existsSync(directory)) continue
+  for (const name of readdirSync(directory)) {
+    const absolute = join(directory, name, 'Module.bsl')
+    try {
+      const info = statSync(absolute)
+      if (info.isFile()) candidates.push({ path: `CommonModules/${name}/Module.bsl`, size: info.size })
+    } catch {}
+  }
+}
+const sampleEntry =
+  candidates.find((entry) => entry.path === HISTORICAL_SAMPLE) ??
+  candidates.sort((left, right) => right.size - left.size)[0]
+if (sampleEntry === undefined) {
+  console.error('[smoke] в кодовой базе нет ни одного CommonModules/*/Module.bsl')
+  process.exit(1)
+}
+const sample = sampleEntry.path
 const file = resolveFile(roots, sample)
 const doc = readDocument(file)
 check('файл найден и прочитан', doc.lines > 500, `${doc.path}: ${doc.lines} стр., EOL ${doc.eol === '\r\n' ? 'CRLF' : 'LF'}, BOM ${doc.bom}`)

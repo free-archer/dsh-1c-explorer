@@ -1,11 +1,44 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { clearGitCache, gitChanges, gitFileDiff, parsePorcelain } from '../plugin/host/git.js'
+import { clearGitCache, gitChanges, gitFileDiff, outputText, parsePorcelain } from '../plugin/host/git.js'
+
+/**
+ * Remove a temporary repository.
+ *
+ * `fs.rmSync` gives up with EPERM on Windows when a git object carries the
+ * read-only attribute; clearing attributes first keeps the suite green instead of
+ * failing inside a `finally` block after the assertions already passed.
+ * @param {string} path - directory to remove.
+ */
+function forceRemove(path) {
+  try {
+    rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    return
+  } catch {}
+  const stack = [path]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    let info
+    try {
+      info = statSync(current)
+    } catch {
+      continue
+    }
+    if (info.isDirectory()) {
+      for (const name of readdirSync(current)) stack.push(join(current, name))
+    } else {
+      try {
+        chmodSync(current, 0o666)
+      } catch {}
+    }
+  }
+  rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+}
 
 /**
  * Git is an optional capability: on a machine without it the review surface is
@@ -60,6 +93,18 @@ test('parsePorcelain reads statuses, renames and untracked files', () => {
   assert.equal(parsed[1].staged, false)
 })
 
+test('git output is read from a string, a Buffer and a { stdout } envelope', () => {
+  // The DSH host resolved promisified `execFile` to the raw string; destructuring
+  // `{ stdout }` from it produced undefined and every repository answered 500.
+  assert.equal(outputText('C:/repo'), 'C:/repo')
+  assert.equal(outputText({ stdout: 'C:/repo' }), 'C:/repo')
+  assert.equal(outputText(Buffer.from('C:/repo', 'utf8')), 'C:/repo')
+  assert.equal(outputText(undefined), null)
+  assert.equal(outputText(null), null)
+  assert.equal(outputText({}), null)
+  assert.equal(outputText(42), null)
+})
+
 test('gitChanges lists root-relative paths and hides files outside the root', gitOpts, async () => {
   const { repo, root } = repository()
   try {
@@ -70,7 +115,8 @@ test('gitChanges lists root-relative paths and hides files outside the root', gi
 
     const status = await gitChanges(root)
     assert.equal(status.available, true)
-    assert.equal(status.repoRoot, repo)
+    // git prints the canonical spelling: an 8.3 `LOCAL_~1` root arrives expanded.
+    assert.equal(status.repoRoot, realpathSync.native(repo))
     assert.deepEqual(status.files.map((file) => [file.path, file.kind, file.unstaged]), [
       ['CommonModules/Модуль/Module.bsl', 'modified', true],
       ['CommonModules/Новый/Module.bsl', 'untracked', true],
@@ -78,7 +124,7 @@ test('gitChanges lists root-relative paths and hides files outside the root', gi
     // README.md lives above the codebase root: it is not part of this explorer.
     assert.equal(status.files.some((file) => file.path.endsWith('README.md')), false)
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    forceRemove(repo)
   }
 })
 
@@ -107,7 +153,7 @@ test('gitFileDiff returns the HEAD text, the working copy and the deleted case',
     assert.equal(deleted.current.exists, false)
     assert.match(deleted.base.text, /Сообщить\("1"\)/)
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    forceRemove(repo)
   }
 })
 
@@ -122,7 +168,7 @@ test('gitFileDiff compares a renamed file with its previous path', gitOpts, asyn
     assert.match(diff.base.text, /Процедура Тест/)
     assert.equal(diff.current.exists, true)
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    forceRemove(repo)
   }
 })
 
@@ -137,7 +183,7 @@ test('git review reports "not a repository" instead of failing', async () => {
     const diff = await gitFileDiff(outside, 'Module.bsl')
     assert.equal(diff.available, false)
   } finally {
-    rmSync(outside, { recursive: true, force: true })
+    forceRemove(outside)
   }
 })
 
@@ -146,6 +192,6 @@ test('git paths cannot escape the codebase root', gitOpts, async () => {
   try {
     await assert.rejects(() => gitFileDiff(root, '../README.md'), (error) => error.code === 'PATH_ESCAPE')
   } finally {
-    rmSync(repo, { recursive: true, force: true })
+    forceRemove(repo)
   }
 })
