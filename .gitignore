@@ -12,3 +12,4 @@ Thumbs.db
 # локальная подготовка обновления DSH 0.2.2 (рантайм + скрипты), в git не нужна
 .tmp-fetch/
 .tmp-preview/
+.tmp-pack/
