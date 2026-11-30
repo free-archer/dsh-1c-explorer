@@ -75,6 +75,9 @@ test('the tab renders its empty state without a session', renderOpts, () => {
   assert.match(html, /class="bslx-root"/)
   // Default palette follows the app theme.
   assert.match(html, /data-bslx-palette="dsh"/)
+  // The code font size is handed down as a CSS variable, so changing it does not
+  // rebuild the editor (the default is the historical 12.5px).
+  assert.match(html, /--bslx-code-font-size:12\.5px/)
   assert.match(html, /1C/)
   assert.match(html, /корень не найден/)
   assert.match(html, /файл не открыт/)
@@ -165,9 +168,13 @@ test('the diff and settings panels render their content', renderOpts, async () =
   assert.match(settingsHtml, /\/base\/src/)
   // Palette picker: every preset is offered and the active one is selected.
   assert.match(settingsHtml, /<option value="dsh">/)
-  assert.match(settingsHtml, /<option value="contrast">/)
-  assert.match(settingsHtml, /<option value="light">/)
+  assert.match(settingsHtml, /<option value="zcode">ZCode \(светлая\)/)
+  assert.match(settingsHtml, /<option value="vscode-light">VS Code Light\+/)
   assert.match(settingsHtml, /<option value="vscode-dark" selected="">/)
+  // Code font size: a slider plus a number field, both bound to the same value.
+  assert.match(settingsHtml, /type="range"/)
+  assert.match(settingsHtml, /type="number"/)
+  assert.match(settingsHtml, /Размер шрифта кода/)
 })
 
 test('the git review renders changed files and the side-by-side comparison', renderOpts, async () => {

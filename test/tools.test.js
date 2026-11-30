@@ -150,15 +150,32 @@ test('bsl_edit refuses a request without a target', async () => {
 test('config normalizes, persists and reloads', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-1c-cfg-'))
   const file = join(dir, 'config.json')
-  assert.deepEqual(loadConfig(file), { roots: [], enforcement: 'strict', palette: 'dsh' })
-  const saved = saveConfig({ roots: ['/base/one/', '/base/one', '/base/two'], enforcement: 'soft', palette: 'contrast' }, file)
-  assert.deepEqual(saved, { roots: ['/base/one', '/base/two'], enforcement: 'soft', palette: 'contrast' })
+  const defaults = { roots: [], enforcement: 'strict', palette: 'dsh', codeFontSize: 12.5 }
+  assert.deepEqual(loadConfig(file), defaults)
+  const saved = saveConfig(
+    { roots: ['/base/one/', '/base/one', '/base/two'], enforcement: 'soft', palette: 'vscode-dark', codeFontSize: 15 },
+    file,
+  )
+  assert.deepEqual(saved, { roots: ['/base/one', '/base/two'], enforcement: 'soft', palette: 'vscode-dark', codeFontSize: 15 })
   assert.deepEqual(loadConfig(file), saved)
   assert.throws(() => normalizeConfig({ enforcement: 'hard' }), /enforcement/)
   assert.throws(() => normalizeConfig({ roots: [''] }), /roots/)
   assert.throws(() => normalizeConfig({ palette: 'solarized' }), /palette/)
-  assert.deepEqual(normalizeConfig({}), { roots: [], enforcement: 'strict', palette: 'dsh' })
-  assert.deepEqual(normalizeConfig({ palette: 'vscode-dark' }), { roots: [], enforcement: 'strict', palette: 'vscode-dark' })
+  assert.throws(() => normalizeConfig({ codeFontSize: 'крупный' }), /codeFontSize/)
+  assert.deepEqual(normalizeConfig({}), defaults)
+  assert.deepEqual(normalizeConfig({ palette: 'vscode-dark' }), { ...defaults, palette: 'vscode-dark' })
+  // Old palette ids keep an existing config usable instead of dropping its roots.
+  assert.deepEqual(normalizeConfig({ palette: 'contrast' }), { ...defaults, palette: 'vscode-dark' })
+  assert.deepEqual(normalizeConfig({ palette: 'light', roots: ['/base/src'] }), {
+    ...defaults,
+    palette: 'vscode-light',
+    roots: ['/base/src'],
+  })
+  // A size outside the slider range snaps to the nearest allowed value, so a
+  // hand-edited config cannot hide the code behind a 4px or 96px font.
+  assert.equal(normalizeConfig({ codeFontSize: 4 }).codeFontSize, 10)
+  assert.equal(normalizeConfig({ codeFontSize: 96 }).codeFontSize, 24)
+  assert.equal(normalizeConfig({ codeFontSize: 15.7 }).codeFontSize, 15.5)
 })
 
 test('focus store validates, expires and renders', () => {

@@ -102,36 +102,47 @@ export const CSS = `
 /* ---- syntax palettes -------------------------------------------------------
    The default palette ("dsh") sets nothing: the editor inherits the theme's shiki
    tokens and follows light/dark with the rest of the shell. A named palette only
-   overrides the code colours; chrome keeps using DSH alias tokens. */
-.bslx-root[data-bslx-palette="contrast"] {
-  --bslx-comment: #8b949e;
-  --bslx-string: #7ee787;
-  --bslx-date: #d2a8ff;
-  --bslx-number: #79c0ff;
-  --bslx-keyword: #ff7b72;
-  --bslx-annotation: #ffa657;
-  --bslx-preprocessor: #f0883e;
-  --bslx-punct: #c9d1d9;
+   overrides the code colours; chrome keeps using DSH alias tokens.
+
+   Token groups follow the table the user works by: strings, numbers/dates,
+   brackets, operators, keywords and variables. Punctuation that is neither a
+   bracket nor an operator (commas, semicolons, dots) intentionally stays the text
+   colour — that is what VS Code does. */
+.bslx-root[data-bslx-palette="zcode"] {
+  --bslx-comment: #6a737d;
+  --bslx-string: #000000;
+  --bslx-date: #000000;
+  --bslx-number: #000000;
+  --bslx-bracket: #c62828;
+  --bslx-operator: #c05621;
+  --bslx-keyword: #14459c;
+  --bslx-variable: var(--dsw-alias-label-primary);
+  --bslx-annotation: #795e26;
+  --bslx-preprocessor: #14459c;
+}
+.bslx-root[data-bslx-palette="vscode-light"] {
+  --bslx-comment: #008000;
+  --bslx-string: #000000;
+  --bslx-date: #000000;
+  --bslx-number: #000000;
+  --bslx-bracket: #c62828;
+  --bslx-operator: #c05621;
+  --bslx-keyword: #0000ff;
+  --bslx-variable: #001080;
+  --bslx-annotation: #795e26;
+  --bslx-preprocessor: #af00db;
 }
 .bslx-root[data-bslx-palette="vscode-dark"] {
   --bslx-comment: #6a9955;
-  --bslx-string: #ce9178;
-  --bslx-date: #b5cea8;
-  --bslx-number: #b5cea8;
-  --bslx-keyword: #569cd6;
+  --bslx-string: #a5d6ff;
+  --bslx-date: #79c0ff;
+  --bslx-number: #79c0ff;
+  --bslx-bracket: #ffa657;
+  --bslx-operator: #ffa657;
+  --bslx-keyword: #c586c0;
+  --bslx-variable: #c9d1d9;
   --bslx-annotation: #dcdcaa;
   --bslx-preprocessor: #c586c0;
-  --bslx-punct: #d4d4d4;
-}
-.bslx-root[data-bslx-palette="light"] {
-  --bslx-comment: #6a737d;
-  --bslx-string: #0a7a34;
-  --bslx-date: #af00db;
-  --bslx-number: #098658;
-  --bslx-keyword: #0033b3;
-  --bslx-annotation: #795e26;
-  --bslx-preprocessor: #af00db;
-  --bslx-punct: #24292f;
 }
 
 /* floating "ask the agent" button beside a live selection */
@@ -333,7 +344,12 @@ export const CSS = `
   border-bottom: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); }
 .bslx-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px;
   color: var(--dsw-alias-label-secondary); }
-.bslx-field select.bslx-input { height: 28px; }
+.bslx-field .bslx-input { height: 28px; }
+/* Font size: a slider for the feel plus a number for the exact value, so the
+   setting can be dragged and typed. */
+.bslx-field-row { display: flex; align-items: center; gap: 8px; }
+.bslx-range { flex: 1; min-width: 0; height: 20px; accent-color: var(--dsw-alias-brand-primary); }
+.bslx-input-num { flex: none; width: 62px; text-align: right; font-variant-numeric: tabular-nums; }
 
 /* ---- right panel (native right Sidebar) ------------------------------------
    The same explorer docked in a narrow column: the tree first, then the editor

@@ -32,6 +32,15 @@ export const KEYWORDS = new Set([
 /** Keywords that read better as operators (`НЕ`, `И`, `ИЛИ`). */
 export const OPERATOR_KEYWORDS = new Set(['не', 'и', 'или', 'not', 'and', 'or'])
 
+/**
+ * Brackets, coloured as their own group. Angle brackets are NOT here: in 1C
+ * `<`, `>` and `<>` are comparisons, not delimiters, so they are operators.
+ */
+export const BRACKETS = new Set(['(', ')', '[', ']', '{', '}'])
+
+/** Arithmetic and comparison operators; the two-character forms are matched first. */
+export const OPERATORS = new Set(['=', '+', '-', '*', '/', '<', '>'])
+
 /** Preprocessor directives that open/close a region (the outline nests on them). */
 export const REGION_OPEN = new Set(['#область', '#region'])
 export const REGION_CLOSE = new Set(['#конецобласти', '#endregion'])
@@ -69,8 +78,14 @@ const QUERY_START = /^\s*(?:выбрать|select)(?![\p{L}\p{N}_])/iu
 /**
  * Token kinds produced by {@link lexLine}. `plain` text (whitespace and anything
  * the lexer does not claim) is intentionally absence of a token.
+ *
+ * Brackets and operators are separate kinds rather than one `punct` bucket: the
+ * palettes colour `()`/`[]`/`{}` differently from `=`/`+`/`<=`, which is how
+ * VS Code and ZCode render 1C, and the lexer is the only place that decides it.
+ *
  * @typedef {'comment' | 'string' | 'queryKeyword' | 'date' | 'number' | 'keyword'
- *   | 'operatorKeyword' | 'annotation' | 'preprocessor' | 'identifier' | 'punct'}
+ *   | 'operatorKeyword' | 'annotation' | 'preprocessor' | 'identifier' | 'bracket'
+ *   | 'operator' | 'punct'}
  *   TokenKind
  *
  * @typedef {{ type: TokenKind, start: number, end: number }} Token
@@ -199,14 +214,16 @@ export function lexLine(text, state = createLexerState()) {
       continue
     }
 
-    // Two-character operators first, then single punctuation.
+    // Two-character operators first, then single brackets/operators/punctuation.
     const two = line.slice(pos, pos + 2)
     if (two === '<>' || two === '<=' || two === '>=') {
-      tokens.push({ type: 'punct', start: pos, end: pos + 2 })
+      tokens.push({ type: 'operator', start: pos, end: pos + 2 })
       pos += 2
       continue
     }
-    tokens.push({ type: 'punct', start: pos, end: pos + 1 })
+    const one = line[pos]
+    const type = BRACKETS.has(one) ? 'bracket' : OPERATORS.has(one) ? 'operator' : 'punct'
+    tokens.push({ type, start: pos, end: pos + 1 })
     pos += 1
   }
 

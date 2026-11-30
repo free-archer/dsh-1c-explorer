@@ -60,8 +60,10 @@ const TOKEN_TAG = {
   operatorKeyword: 'operatorKeyword',
   annotation: 'annotation',
   preprocessor: 'meta',
+  bracket: 'bracket',
+  operator: 'operator',
   punct: 'punctuation',
-  identifier: null,
+  identifier: 'variableName',
 }
 
 /**
@@ -118,7 +120,20 @@ export const bslHighlightStyle = HighlightStyle.define([
   { tag: tags.operatorKeyword, color: 'var(--bslx-keyword, var(--shiki-token-keyword, #ff7b9c))' },
   { tag: tags.annotation, color: 'var(--bslx-annotation, var(--shiki-token-parameter, #7cc7ff))' },
   { tag: tags.meta, color: 'var(--bslx-preprocessor, var(--shiki-token-keyword, #ff7b9c))', fontStyle: 'italic' },
-  { tag: tags.punctuation, color: 'var(--bslx-punct, var(--shiki-token-punctuation, #a0a6b1))' },
+  // Brackets and operators are coloured separately in ZCode/VS Code palettes, so
+  // they no longer share the punctuation colour. Unstyled punctuation (commas,
+  // semicolons, dots) stays the text colour, exactly as in VS Code.
+  {
+    tag: tags.bracket,
+    color: 'var(--bslx-bracket, var(--shiki-token-punctuation, #a0a6b1))',
+  },
+  {
+    tag: tags.operator,
+    color: 'var(--bslx-operator, var(--shiki-token-punctuation, #a0a6b1))',
+  },
+  // Variables: the `dsh` palette leaves them the text colour (`inherit`), while
+  // VS Code Light+ asks for its own blue.
+  { tag: tags.variableName, color: 'var(--bslx-variable, inherit)' },
 ])
 
 /**
@@ -154,7 +169,9 @@ const bslFoldService = foldService.of((state, lineStart) => {
 const theme = EditorView.theme({
   '&': {
     height: '100%',
-    fontSize: '12.5px',
+    // The size is a user preference (⚙ → «Размер шрифта кода»), handed to the tab
+    // root as `--bslx-code-font-size`; the fallback is the historical 12.5px.
+    fontSize: 'var(--bslx-code-font-size, 12.5px)',
     backgroundColor: 'var(--dsw-alias-bg-base)',
     color: 'var(--dsw-alias-label-primary)',
   },

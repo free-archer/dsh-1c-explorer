@@ -41,6 +41,7 @@ import { ENFORCEMENT, buildTarget, renderPromptMessage } from '../shared/bsl-con
 import { diffLines, lineDiff, lineMarks } from '../shared/bsl-diff.js'
 import { parseCallee } from '../shared/bsl-navigation.js'
 import { findMethod } from '../shared/bsl-outline.js'
+import { CODE_FONT_SIZE } from '../shared/ui-prefs.js'
 import { apiDelete, apiGet, apiPost } from './api.js'
 import {
   applyDiffMarks,
@@ -589,6 +590,8 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   const [loading, setLoading] = useState(true)
   const [enforcement, setEnforcement] = useState(ENFORCEMENT.strict)
   const [palette, setPalette] = useState('dsh')
+  /** Code font size, in CSS pixels; previewed live from ⚙, saved with the form. */
+  const [codeFontSize, setCodeFontSize] = useState(CODE_FONT_SIZE.defaultValue)
   const [objQuery, setObjQuery] = useState('')
   const [objResult, setObjResult] = useState(null)
   const [objBusy, setObjBusy] = useState(false)
@@ -670,6 +673,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
       setConfig(configBody.config ?? null)
       if (configBody.config?.enforcement !== undefined) setEnforcement(configBody.config.enforcement)
       if (typeof configBody.config?.palette === 'string') setPalette(configBody.config.palette)
+      if (typeof configBody.config?.codeFontSize === 'number') setCodeFontSize(configBody.config.codeFontSize)
       const tree = await apiGet('/tree', { sessionId, root: available[0]?.path, path: '' })
       setListings(new Map([[treeKey(0, ''), tree.entries.slice(0, TREE_PAGE)]]))
       setExpanded(new Set())
@@ -1793,6 +1797,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         setConfig(body.config)
         setEnforcement(body.config.enforcement)
         if (typeof body.config.palette === 'string') setPalette(body.config.palette)
+        if (typeof body.config.codeFontSize === 'number') setCodeFontSize(body.config.codeFontSize)
         setSettings({ open: false, busy: false, error: null })
         setNotice(`Настройки сохранены: режим ${body.config.enforcement === ENFORCEMENT.strict ? 'строгий' : 'мягкий'}`)
         await bootstrap()
@@ -1803,6 +1808,31 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
     },
     [bootstrap, openFile, activePath],
   )
+
+  /**
+   * Open or close the settings popover.
+   *
+   * The font size is previewed on the code while the slider moves; the effect
+   * below reverts that preview when the panel closes without saving, so the code
+   * never keeps a size the config does not have.
+   */
+  const toggleSettings = useCallback(() => {
+    setSettings((current) => ({ open: !current.open, busy: false, error: null }))
+  }, [])
+
+  /** Whether the settings panel was open on the previous render. */
+  const settingsWasOpen = useRef(false)
+  /** Closing the panel (×, ⚙ or Escape) drops the unsaved font-size preview. */
+  useEffect(() => {
+    if (settings.open) {
+      settingsWasOpen.current = true
+      return
+    }
+    if (!settingsWasOpen.current) return
+    settingsWasOpen.current = false
+    const saved = typeof config?.codeFontSize === 'number' ? config.codeFontSize : CODE_FONT_SIZE.defaultValue
+    setCodeFontSize(saved)
+  }, [settings.open, config])
 
   /** Tree column: code search, object filter and the codebase tree. */
   const treeBody = (
@@ -1975,7 +2005,8 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
           busy={settings.busy}
           error={settings.error}
           onSave={(patch) => void saveSettings(patch)}
-          onClose={() => setSettings({ open: false, busy: false, error: null })}
+          onClose={toggleSettings}
+          onFontSizeChange={setCodeFontSize}
         />
       ) : null}
     </>
@@ -2004,6 +2035,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
         data-bslx-palette={palette}
         data-bslx-pane={codePane ? 'code' : 'tree'}
         data-bslx-methods={methodsPane ? 'true' : 'false'}
+        style={{ '--bslx-code-font-size': `${codeFontSize}px` }}
       >
         <div className={'bslx-sb-bar'}>
           {codePane ? (
@@ -2129,7 +2161,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
             type={'button'}
             className={'bslx-icon'}
             title={'Настройки плагина'}
-            onClick={() => setSettings({ open: !settings.open, busy: false, error: null })}
+            onClick={toggleSettings}
           >
             ⚙
           </button>
@@ -2166,7 +2198,12 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
   }
 
   return (
-    <div className={'bslx-root'} ref={rootRef} data-bslx-palette={palette}>
+    <div
+      className={'bslx-root'}
+      ref={rootRef}
+      data-bslx-palette={palette}
+      style={{ '--bslx-code-font-size': `${codeFontSize}px` }}
+    >
       <div className={'bslx-side'}>
         <div className={'bslx-side-head'}>
           <strong>1C</strong>
@@ -2266,7 +2303,7 @@ export function ExplorerTab({ sessionId, inputActions, layout = 'tab', visible =
             type={'button'}
             className={'bslx-icon'}
             title={'Настройки плагина'}
-            onClick={() => setSettings({ open: !settings.open, busy: false, error: null })}
+            onClick={toggleSettings}
           >
             ⚙
           </button>

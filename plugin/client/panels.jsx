@@ -10,6 +10,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import { diffLines, diffRows } from '../shared/bsl-diff.js'
+import { CODE_FONT_SIZE, normalizeCodeFontSize } from '../shared/ui-prefs.js'
 
 /**
  * Method/region outline of the open module.
@@ -352,22 +353,72 @@ export function DiffView({ view, onClose, onOpenFile, onRefresh }) {
 }
 
 /**
- * Settings popover: codebase roots and the enforcement mode.
+ * Settings popover: codebase roots, the enforcement mode, the syntax palette and
+ * the code font size.
  *
  * Saved through the host's `/api/config`, which also re-registers or removes the
  * `bsl_edit` tool — the mode is not decoration, it changes what the agent can do.
+ * The font size is previewed live while the slider moves (`onFontSizeChange`), so
+ * the user sees the result on the code behind the panel before committing it.
+ *
+ * @param {object} props - panel props.
+ * @param {{ roots?: string[], enforcement?: string, palette?: string, codeFontSize?: number } | null} props.config - the saved configuration.
+ * @param {(patch: object) => void} props.onSave - persist the whole form.
+ * @param {() => void} props.onClose - close without saving (the caller reverts the preview).
+ * @param {(size: number) => void} [props.onFontSizeChange] - live font-size preview.
+ * @param {boolean} [props.busy] - a save is in flight.
+ * @param {string | null} [props.error] - why the last save failed.
  */
-export function SettingsPane({ config, onSave, onClose, busy, error }) {
+export function SettingsPane({ config, onSave, onClose, onFontSizeChange = null, busy, error }) {
   const [enforcement, setEnforcement] = useState(config?.enforcement ?? 'strict')
   const [roots, setRoots] = useState((config?.roots ?? []).join('\n'))
   const [palette, setPalette] = useState(config?.palette ?? 'dsh')
+  const [codeFontSize, setCodeFontSize] = useState(config?.codeFontSize ?? CODE_FONT_SIZE.defaultValue)
+  /** Raw text of the number field: typing "1" on the way to "14" must not jump to 10. */
+  const [sizeText, setSizeText] = useState(String(config?.codeFontSize ?? CODE_FONT_SIZE.defaultValue))
+
+  /** A size within the allowed range, or null when the value is unusable. */
+  const parseSize = (raw) => {
+    const size = Number(raw)
+    if (!Number.isFinite(size) || size < CODE_FONT_SIZE.min || size > CODE_FONT_SIZE.max) return null
+    return size
+  }
+
+  /** Put one size into both fields and preview it on the code. */
+  const applySize = (next) => {
+    setCodeFontSize(next)
+    setSizeText(String(next))
+    onFontSizeChange?.(next)
+  }
+
+  /** Slider: always inside the range because of `min`/`max`/`step`. */
+  const onSlider = (raw) => {
+    const size = parseSize(raw)
+    if (size !== null) applySize(normalizeCodeFontSize(size))
+  }
+
+  /** Number field: preview while the value is valid, snap on blur. */
+  const onNumber = (raw) => {
+    setSizeText(raw)
+    const size = parseSize(raw)
+    if (size === null) return
+    setCodeFontSize(size)
+    onFontSizeChange?.(size)
+  }
+
+  const onNumberBlur = () => {
+    applySize(normalizeCodeFontSize(sizeText === '' ? CODE_FONT_SIZE.defaultValue : sizeText))
+  }
 
   const save = () => {
     const list = roots
       .split('\n')
       .map((line) => line.trim())
       .filter((line) => line !== '')
-    onSave({ enforcement, roots: list, palette })
+    // The field may still hold a half-typed or out-of-range number: persist what
+    // it means, not what was last accepted while typing.
+    const size = sizeText === '' ? CODE_FONT_SIZE.defaultValue : normalizeCodeFontSize(sizeText)
+    onSave({ enforcement, roots: list, palette, codeFontSize: size })
   }
 
   return (
@@ -387,15 +438,45 @@ export function SettingsPane({ config, onSave, onClose, busy, error }) {
         <span>Подсветка синтаксиса</span>
         <select className={'bslx-input'} value={palette} onChange={(event) => setPalette(event.target.value)}>
           <option value={'dsh'}>как в DSH — следует теме приложения (light/dark)</option>
-          <option value={'contrast'}>контрастная (тёмная)</option>
+          <option value={'zcode'}>ZCode (светлая)</option>
+          <option value={'vscode-light'}>VS Code Light+</option>
           <option value={'vscode-dark'}>VS Code Dark+</option>
-          <option value={'light'}>светлая</option>
         </select>
         <span className={'bslx-hint'} style={{ padding: '0' }}>
           «Как в DSH» ничего не переопределяет; остальные пресеты задают фиксированные цвета кода
-          (контрастная и VS Code рассчитаны на тёмный фон).
+          (ZCode и VS Code Light+ рассчитаны на светлый фон, Dark+ — на тёмный).
         </span>
       </label>
+      <div className={'bslx-field'}>
+        <span>Размер шрифта кода, px</span>
+        <div className={'bslx-field-row'}>
+          <input
+            type={'range'}
+            className={'bslx-range'}
+            min={CODE_FONT_SIZE.min}
+            max={CODE_FONT_SIZE.max}
+            step={CODE_FONT_SIZE.step}
+            value={codeFontSize}
+            aria-label={'Размер шрифта кода'}
+            title={'Размер шрифта кода'}
+            onChange={(event) => onSlider(event.target.value)}
+          />
+          <input
+            type={'number'}
+            className={'bslx-input bslx-input-num'}
+            min={CODE_FONT_SIZE.min}
+            max={CODE_FONT_SIZE.max}
+            step={CODE_FONT_SIZE.step}
+            value={sizeText}
+            aria-label={'Размер шрифта кода, точное значение'}
+            onChange={(event) => onNumber(event.target.value)}
+            onBlur={onNumberBlur}
+          />
+        </div>
+        <span className={'bslx-hint'} style={{ padding: '0' }}>
+          {CODE_FONT_SIZE.min}–{CODE_FONT_SIZE.max} px; код меняется сразу, сохраняется кнопкой «Сохранить».
+        </span>
+      </div>
       <label className={'bslx-field'}>
         <span>Корни кодовой базы (по одному в строке; пусто — корень workspace)</span>
         <textarea

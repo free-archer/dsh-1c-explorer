@@ -49,7 +49,7 @@ test('lexer classifies the 1C constructs that matter', () => {
 
   assert.deepEqual(typesOf('#Область')[0], 'preprocessor')
   assert.deepEqual(typesOf('&НаКлиенте'), ['annotation'])
-  assert.deepEqual(typesOf('&Вместо'), ['annotation', 'punct', 'string', 'punct'])
+  assert.deepEqual(typesOf('&Вместо'), ['annotation', 'bracket', 'string', 'bracket'])
 
   const comment = lineOf('Процедура-обманка')
   assert.deepEqual(comment.tokens.map((token) => token.type), ['comment'])
@@ -57,7 +57,7 @@ test('lexer classifies the 1C constructs that matter', () => {
 
   // The `//` here lives INSIDE the string literal, so it must not start a comment.
   const strings = lineOf('Текст = ')
-  assert.deepEqual(strings.tokens.map((token) => token.type), ['identifier', 'punct', 'string', 'punct'])
+  assert.deepEqual(strings.tokens.map((token) => token.type), ['identifier', 'operator', 'string', 'punct'])
 
   const call = lineOf('Возврат Новый Структура')
   const kernel = lineOf('Если Отказ Тогда')
@@ -77,7 +77,21 @@ test('lexer keeps a multi-line string open across lines', () => {
   const second = lexLine('продолжение" + "хвост";', state)
   assert.equal(state.inString, false)
   assert.equal(second.tokens[0].type, 'string')
-  assert.ok(second.tokens.some((token) => token.type === 'punct'))
+  assert.ok(second.tokens.some((token) => token.type === 'operator'))
+  assert.equal(second.tokens.at(-1).type, 'punct')
+})
+
+test('lexer separates brackets from operators', () => {
+  const source = 'Если (А <= Б) И (В <> Г = Д + Е * Ж / З - И)[1] Тогда'
+  const tokens = lexLine(source).tokens
+  const text = (type) => tokens.filter((token) => token.type === type).map((token) => source.slice(token.start, token.end))
+
+  assert.deepEqual(text('bracket'), ['(', ')', '(', ')', '[', ']'])
+  // `<>`, `<=` are two-character comparisons and are operators, not angle brackets.
+  assert.deepEqual(text('operator'), ['<=', '<>', '=', '+', '*', '/', '-'])
+  assert.deepEqual(text('keyword'), ['Если', 'Тогда'])
+  assert.deepEqual(text('operatorKeyword'), ['И', 'И'])
+  assert.equal(text('punct').length, 0)
 })
 
 test('lexer treats doubled quotes as escapes and dates as dates', () => {
